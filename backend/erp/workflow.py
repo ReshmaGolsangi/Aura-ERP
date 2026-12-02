@@ -1,4 +1,4 @@
-"""Business logic for the Sales -> Purchase -> Accounts workflow.
+"""Business logic for the Sales -> Purchase verification -> Accounts approval -> PO -> invoice workflow.
 
 Every function here is transactional and framework-light (no request objects) so the same code is used by
 the API views, the management commands and the tests. Money rules:
@@ -83,15 +83,14 @@ def _require_status(order, *allowed):
 
 @transaction.atomic
 def submit_order(order, user):
-    """Sales submits the OAF to Accounts first. Purchase is intentionally not notified yet."""
+    """Step 1: Sales submits the OAF. It goes to PURCHASE for verification (Accounts is not involved yet)."""
     _require_status(order, "DRAFT")
-    order.status = "PENDING_ACCOUNTS"
+    order.status = "PENDING_PURCHASE"
     order.rejection_reason = ""
     order.save()
-    notify_roles(["ACCOUNTS"], f"Order Approval {order.number} awaits Accounts review",
+    notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} awaits Purchase verification",
                  f"{order.customer.name} / {order.project}\nCustomer PO: {order.customer_po_number}\nPrepared by {user.username}.")
     return order
-
 
 
 @transaction.atomic
@@ -142,7 +141,8 @@ def accounts_resume_hold(order, user):
 
 @transaction.atomic
 def purchase_verify(order, user, items, remarks=""):
-    """Purchase selects distributor/cost after Accounts approval, raises auto-filled PO(s), and closes the queue item."""
+    """Step 2: Purchase VERIFIES the OAF - picks the distributor and buying (cost) rate of every stock line.
+    This is only a verification. NO distributor PO is created here (see raise_purchase_orders)."""
     _require_status(order, "PENDING_PURCHASE")
     by_id = {i.pk: i for i in order.items.select_related("product")}
     for row in items:
@@ -158,19 +158,19 @@ def purchase_verify(order, user, items, remarks=""):
             raise ValidationError(f"Select the distributor and a cost rate for '{it.description}'.")
     order.purchase_checked_by, order.purchase_checked_at = user, timezone.now()
     order.purchase_remarks = remarks or ""
-    # Create PO(s) only now: Accounts approval makes the order available to Purchase,
-    # and this explicit Purchase action raises the distributor PO(s) from the OAF data.
-    generate_purchase_orders(order, user)
-    order.status = "PURCHASE_ORDER_RAISED"
+    order.status = "PENDING_ACCOUNTS"
     order.save()
-    notify_roles(["ACCOUNTS"], f"Distributor PO raised for Order {order.number}",
-                 f"{order.customer.name} / {order.project}\nPO(s) raised by Purchase: {user.username}. Distributor invoices can now be received.")
+    notify_roles(["ACCOUNTS"], f"Order Approval {order.number} verified by Purchase - awaiting Accounts approval",
+                 f"{order.customer.name} / {order.project}\nVerified by {user.username}.")
     return order
+
 
 @transaction.atomic
 def accounts_approve(order, user, credit_days=None, payment_terms=None, remarks=""):
-    """Accounts approval releases the OAF to Purchase; it does NOT create distributor POs."""
+    """Step 3: Accounts approval (only after Purchase verification). Releases the OAF to Purchase for PO raising."""
     _require_status(order, "PENDING_ACCOUNTS")
+    if order.purchase_checked_at is None:
+        raise ValidationError("Purchase verification is compulsory before Accounts approval.")
     if credit_days not in (None, ""):
         order.credit_days = int(credit_days)
     if payment_terms is not None:
@@ -179,18 +179,21 @@ def accounts_approve(order, user, credit_days=None, payment_terms=None, remarks=
     order.accounts_remarks = remarks or ""
     order.accounts_hold_until = None
     order.accounts_hold_reason = ""
-    order.status = "PENDING_PURCHASE"
+    order.status = "APPROVED"
     order.save()
-    notify_roles(["PURCHASE_MANAGER"], f"Order {order.number} approved - ready to place distributor PO",
-                 f"{order.customer.name} / {order.project}\nApproved by Accounts: {user.username}. Purchase can now select distributors and raise PO(s).")
+    notify_roles(["PURCHASE_MANAGER"], f"Order {order.number} approved - raise distributor PO(s)",
+                 f"{order.customer.name} / {order.project}\nApproved by Accounts: {user.username}.")
     return order
+
 
 @transaction.atomic
 def reject_order(order, user, reason):
-    _require_status(order, "PENDING_PURCHASE", "PENDING_ACCOUNTS")
+    """Purchase may reject at verification; Accounts may reject at approval (or while on hold)."""
+    _require_status(order, "PENDING_PURCHASE", "PENDING_ACCOUNTS", "ON_HOLD")
     if not (reason or "").strip():
         raise ValidationError("A rejection reason is required.")
     order.status, order.rejection_reason, order.rejected_by = "REJECTED", reason.strip(), user
+    order.accounts_hold_until, order.accounts_hold_reason, order.status_before_hold = None, "", ""
     order.save()
     notify_roles(["SALES", "SALES_MANAGER"], f"Order Approval {order.number} rejected", reason)
     return order
@@ -226,28 +229,65 @@ def resume_order(order, user):
     return order
 
 
-# ----------------------------------------------------------------------------- distributor PO (auto-filled)
+# ----------------------------------------------------------------------------- distributor POs (separate step)
 @transaction.atomic
-def generate_purchase_orders(order, user):
-    """One DRAFT PO per distributor, auto-filled from the approved order (idempotent)."""
-    if order.purchase_orders.exists():
-        return list(order.purchase_orders.all())
+def raise_purchase_orders(order, user, lines=None, notes=""):
+    """Step 4: Purchase raises distributor PO(s) from an Accounts-APPROVED OAF.
+
+    * Can be called MANY times: every call creates new POs for the quantities chosen now, so one OAF can
+      have several POs (also several to the same distributor, e.g. staggered deliveries).
+    * lines = [{"id": <oaf line id>, "qty": <qty now>, optional "distributor", "cost_rate"}].
+      Empty / None => every stock line, for its full still-unplaced quantity.
+    * One PO is created per distributor in each call; PO qty can never exceed the OAF line qty in total.
+    """
+    _require_status(order, "APPROVED", "PURCHASE_ORDER_RAISED")
+    items = {i.pk: i for i in order.items.select_related("product", "distributor")}
+    chosen = []                                   # [(order_item, qty)]
+    if lines:
+        for row in lines:
+            it = items.get(int(row.get("id", 0)))
+            if not it:
+                raise ValidationError("Unknown order line.")
+            if "distributor" in row and row["distributor"]:
+                it.distributor_id = int(row["distributor"])
+            if row.get("cost_rate") not in (None, ""):
+                it.cost_rate = D(row["cost_rate"])
+            qty = D(row.get("qty"), str(it.po_pending_qty))
+            if qty <= 0:
+                continue
+            chosen.append((it, qty))
+    else:
+        chosen = [(it, it.po_pending_qty) for it in items.values() if it.po_pending_qty > 0]
+    if not chosen:
+        raise ValidationError("Nothing left to place on a distributor PO for this order.")
     groups = defaultdict(list)
-    for it in order.items.select_related("product", "distributor"):
-        if it.distributor_id:
-            groups[it.distributor_id].append(it)
+    for it, qty in chosen:
+        if not it.is_stock_item:
+            raise ValidationError(f"'{it.description}' is a service line and does not need a distributor PO.")
+        if not it.distributor_id or it.cost_rate <= 0:
+            raise ValidationError(f"'{it.description}' has no verified distributor / cost rate.")
+        if qty > it.po_pending_qty:
+            raise ValidationError(f"'{it.description}': only {it.po_pending_qty:g} is still unplaced "
+                                  f"(ordered {it.qty:g}, already on POs {it.po_qty:g}).")
+        it.save(update_fields=["distributor", "cost_rate"])
+        groups[it.distributor_id].append((it, qty))
     created = []
-    for items in groups.values():
+    for entries in groups.values():
         po = PurchaseOrder.objects.create(
-            number=NumberSequence.next("PO", "PO"), distributor=items[0].distributor, status="DRAFT",
+            number=NumberSequence.next("PO", "PO"), distributor=entries[0][0].distributor, status="DRAFT",
             reference=f"{order.customer.name} / {order.project or order.number}",
             end_user=order.customer.name, project=order.project, order=order, created_by=user,
-            notes=f"Auto-generated from Order Approval {order.number} (Customer PO {order.customer_po_number}).")
-        for it in items:
+            notes=(notes or f"Raised from Order Approval {order.number} (Customer PO {order.customer_po_number})."))
+        for it, qty in entries:
             PurchaseOrderItem.objects.create(
-                po=po, product=it.product, description=it.description, hsn_sac=it.hsn_sac, qty=it.qty,
+                po=po, product=it.product, description=it.description, hsn_sac=it.hsn_sac, qty=qty,
                 rate=it.cost_rate, gst_percent=it.gst_percent, order_item=it)
         created.append(po)
+    if order.status != "PURCHASE_ORDER_RAISED":
+        order.status = "PURCHASE_ORDER_RAISED"
+        order.save(update_fields=["status", "updated_at"])
+    notify_roles(["ACCOUNTS"], f"Distributor PO(s) raised for Order {order.number}",
+                 f"{order.customer.name} / {order.project}\nPO(s): {', '.join(p.number for p in created)} (by {user.username}).")
     return created
 
 
@@ -257,6 +297,8 @@ def receive_distributor_invoice(po, data, user):
     """Record a distributor's invoice against a PO and INCREASE stock for catalogue products."""
     if po.status == "CANCELLED":
         raise ValidationError("This purchase order is cancelled.")
+    if po.order_id and po.order.status == "STOPPED":
+        raise ValidationError("The linked order is STOPPED by the Super Admin; goods receipt is frozen.")
     invoice_no = (data.get("invoice_no") or "").strip()
     if not invoice_no:
         raise ValidationError({"invoice_no": "Distributor invoice number is required."})
@@ -290,18 +332,16 @@ def receive_distributor_invoice(po, data, user):
 # ----------------------------------------------------------------------------- customer tax invoice
 @transaction.atomic
 def create_tax_invoice(order, data, user):
-    """Accounts generates a Customer Tax Invoice only after a distributor PO exists.
+    """Accounts generates a Customer Tax Invoice for an Accounts-APPROVED order.
 
-
-    The status gate also accepts PENDING_PURCHASE for legacy/manual handovers, but
-    only when a linked PO exists. The pending queue separately requires invoiceable
-    quantity, so a PO without goods receipt cannot be billed for stock items.
-    Issuing the invoice is the stock OUT event, handled below exactly once.
+    Stock lines can only be invoiced up to the quantity actually RECEIVED against the distributor PO items of
+    that line (OrderApprovalItem.invoiceable_qty); service lines need no receipt. Issuing the invoice is the
+    stock OUT event and happens here exactly once.
     """
-    if order.status not in ("PURCHASE_ORDER_RAISED", "APPROVED", "PENDING_PURCHASE"):
-        raise ValidationError("Customer invoicing is allowed only after Accounts approval and Purchase has created a distributor PO.")
-    if order.status == "PENDING_PURCHASE" and not order.purchase_orders.exists():
-        raise ValidationError("Purchase must create the linked distributor PO before Accounts can invoice this order.")
+    if order.status == "STOPPED":
+        raise ValidationError("This order is STOPPED by the Super Admin. Ask the Super Admin to resume it.")
+    if order.status not in ("APPROVED", "PURCHASE_ORDER_RAISED"):
+        raise ValidationError("Customer invoicing is allowed only after Purchase verification and Accounts approval.")
     order_items = {i.pk: i for i in order.items.select_related("product")}
     lines, need = [], defaultdict(Decimal)
     for row in data.get("items", []):
@@ -371,6 +411,44 @@ def cancel_tax_invoice(inv, user, reason):
             StockMovement.objects.create(product_id=it.product_id, qty=it.qty, kind="REV", created_by=user,
                                          reference=f"{inv.number} cancelled")
     return inv
+
+
+# ----------------------------------------------------------------------------- Accounts invoice queue
+def invoice_state(order):
+    """Where an approved order stands for customer invoicing.
+      PENDING   - at least one line has received/unbilled quantity (or is a service line): Accounts can invoice now.
+      COMPLETED - every line is fully invoiced.
+      WAITING   - nothing to invoice yet (goods not received from the distributor).
+    Decided purely from quantities, so partial receipts / partial invoices behave correctly."""
+    items = list(order.items.all())
+    if any(i.invoiceable_qty > 0 for i in items):
+        return "PENDING"
+    if items and all(i.invoiced_qty >= i.qty for i in items):
+        return "COMPLETED"
+    return "WAITING"
+
+
+def last_invoice_date(order):
+    dates = [t.invoice_date for t in order.tax_invoices.all() if t.status == "ISSUED"]
+    return max(dates) if dates else None
+
+
+def invoice_queue(win=(None, None)):
+    """Return {"PENDING": [...], "WAITING": [...], "COMPLETED": [...]} of approved orders.
+    Date window: PENDING/WAITING by the OAF creation date, COMPLETED by the date of the last tax invoice.
+    The SAME function feeds the queue screen and the Accounts dashboard, so their counts always agree."""
+    from .filters import in_window
+    release_expired_accounts_holds()
+    qs = OrderApproval.objects.filter(status__in=("APPROVED", "PURCHASE_ORDER_RAISED")) \
+        .select_related("quotation__customer", "quotation__owner") \
+        .prefetch_related("items__product", "items__distributor", "purchase_orders__distributor", "tax_invoices")
+    out = {"PENDING": [], "WAITING": [], "COMPLETED": []}
+    for o in qs:
+        state = invoice_state(o)
+        ref = last_invoice_date(o) if state == "COMPLETED" else o.created_at
+        if in_window(ref, win):
+            out[state].append(o)
+    return out
 
 
 # ----------------------------------------------------------------------------- reminders

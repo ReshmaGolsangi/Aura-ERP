@@ -1,13 +1,17 @@
-// Accounts: approved orders whose goods have arrived and are not yet billed -> generate the Customer Tax Invoice.
-// Credit terms: single due date (invoice date + credit days) or custom instalments that drive the reminders.
+// Accounts invoice queue in three collapsible sections:
+//   Pending   - goods received and not yet billed  -> Accounts creates the Customer Tax Invoice here
+//   Waiting   - approved, but the distributor goods have not arrived yet (nothing to bill)
+//   Completed - every line fully invoiced
+// All three honour the date / month / year filter. Credit terms: single due date or custom instalments.
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api, { dmy, errText, inr, sendDoc, today } from '../api';
-import { Badge, Empty, PageHeader } from '../ui.jsx';
+import { Badge, Collapsible, DateFilter, Empty, NO_DATES, PageHeader, cleanParams } from '../ui.jsx';
 
 export default function PendingInvoices() {
   const go = useNavigate();
-  const [rows, setRows] = useState([]);
+  const [q, setQ] = useState({ pending: [], waiting: [], completed: [], counts: { pending: 0, waiting: 0, completed: 0 } });
+  const [dates, setDates] = useState(NO_DATES);
   const [form, setForm] = useState(null);
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(true);
@@ -15,11 +19,11 @@ export default function PendingInvoices() {
   // silently look like an empty billing queue.
   const load = async () => {
     setLoading(true); setErr('');
-    try { const r = await api.get('pending-invoices/'); setRows(Array.isArray(r.data) ? r.data : []); }
-    catch (e) { setRows([]); setErr(errText(e)); }
+    try { const r = await api.get('invoice-queue/', { params: cleanParams(dates) }); setQ(r.data); }
+    catch (e) { setErr(errText(e)); }
     finally { setLoading(false); }
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [dates]);
 
   const open = (o) => setForm({
     order: o.id, number: o.number, customer: o.customer_name, invoice_date: today(), credit_days: o.credit_days, terms: o.payment_terms || '', split: false, installments: [],
@@ -45,7 +49,8 @@ export default function PendingInvoices() {
 
   return (
     <>
-      <PageHeader title="Pending Customer Tax Invoices" sub="Orders with received goods and invoiceable quantities. Open an order to issue its customer invoice."><button className="sec" onClick={load}>Refresh queue</button></PageHeader>
+      <PageHeader title="Customer Tax Invoices – Pending / Completed" sub="Pending = received goods not yet billed. Completed = every line fully invoiced."><button className="sec" onClick={load}>Refresh queue</button></PageHeader>
+      <DateFilter value={dates} onChange={setDates} />
       {form && (
         <div className="card flat"><h3>Generate Tax Invoice – {form.number} · {form.customer}</h3>
           <div className="grid">
@@ -74,13 +79,25 @@ export default function PendingInvoices() {
           <p className="err">{err}</p><button onClick={save}>Generate tax invoice &amp; deduct stock</button> <button className="sec" onClick={() => setForm(null)}>Cancel</button>
         </div>)}
       {err && <div className="card"><p className="err">Unable to load the Accounts invoice queue: {err}</p><button onClick={load}>Retry</button></div>}
-      <div className="card">
-        {loading ? <p className="muted">Loading pending invoices…</p> : rows.length === 0 ? <Empty>Nothing pending. Orders appear here after the distributor invoice is recorded and goods are received.</Empty> :
+      {loading && <p className="muted">Loading invoice queue…</p>}
+      <Collapsible title="Pending – ready to invoice" count={q.counts.pending} tone="blue" defaultOpen>
+        {q.pending.length === 0 ? <Empty>Nothing pending. Orders appear here after the distributor invoice is recorded and goods are received.</Empty> :
           <div className="tablewrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Customer PO</th><th>Project</th><th>Ready to invoice</th><th>Credit days</th><th /></tr></thead>
-            <tbody>{rows.map((o) => <tr key={o.id}><td>{o.number}</td><td>{o.customer_name}</td><td>{o.customer_po_number}</td><td>{o.project}</td>
+            <tbody>{q.pending.map((o) => <tr key={o.id}><td>{o.number}</td><td>{o.customer_name}</td><td>{o.customer_po_number}</td><td>{o.project}</td>
               <td>{o.items.filter((i) => Number(i.invoiceable_qty) > 0).map((i) => `${i.description} × ${Number(i.invoiceable_qty)}`).join('; ')}</td>
               <td>{o.credit_days}</td><td><button className="sm" onClick={() => open(o)}>Create tax invoice</button></td></tr>)}</tbody></table></div>}
-      </div>
+      </Collapsible>
+      <Collapsible title="Waiting for goods from the distributor" count={q.counts.waiting} tone="amber">
+        {q.waiting.length === 0 ? <Empty>No approved order is waiting for goods.</Empty> :
+          <div className="tablewrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Approved on</th><th>Still to receive / invoice</th></tr></thead>
+            <tbody>{q.waiting.map((o) => <tr key={o.id}><td>{o.number}</td><td>{o.customer_name}</td><td>{dmy(o.created_at)}</td>
+              <td>{o.items.filter((i) => Number(i.invoiced_qty) < Number(i.qty)).map((i) => `${i.description}: ordered ${Number(i.qty)}, received ${Number(i.received_qty)}, invoiced ${Number(i.invoiced_qty)}`).join('; ')}</td></tr>)}</tbody></table></div>}
+      </Collapsible>
+      <Collapsible title="Completed – fully invoiced" count={q.counts.completed} tone="green">
+        {q.completed.length === 0 ? <Empty>No completed orders in this period.</Empty> :
+          <div className="tablewrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Customer PO</th><th>Project</th><th>Last invoice</th><th className="num">Order value (ex-GST)</th></tr></thead>
+            <tbody>{q.completed.map((o) => <tr key={o.id}><td>{o.number}</td><td>{o.customer_name}</td><td>{o.customer_po_number}</td><td>{o.project}</td><td>{dmy(o.last_invoice_date)}</td><td className="num">{inr(o.subtotal)}</td></tr>)}</tbody></table></div>}
+      </Collapsible>
     </>
   );
 }

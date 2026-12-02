@@ -358,18 +358,26 @@ class Employee(models.Model):
 
 
 # =============================================================================
-# SALES -> PURCHASE -> ACCOUNTS WORKFLOW
-#   Quotation (WON) -> Sales Order Approval Form -> Accounts approve/hold/reject
-#   -> Purchase orders to place -> Purchase raises distributor PO(s) -> Distributor invoice receipt (stock IN)
-#   -> Accounts "pending invoice" list -> Customer Tax Invoice (stock OUT)
-#   -> Receipts / partial payments -> automated reminders -> Reports
+# SALES -> PURCHASE VERIFICATION -> ACCOUNTS APPROVAL -> DISTRIBUTOR POs -> STOCK -> INVOICE -> CASH -> ORC
+#   Quotation (WON) -> Sales Order Approval Form (OAF)
+#   -> Purchase VERIFIES (distributor + cost per line; no PO yet)
+#   -> Accounts approve / hold / reject
+#   -> Purchase raises one or MORE distributor POs (any lines, any quantities, repeatable)
+#   -> Distributor invoice received (stock IN) -> Accounts customer tax invoice (stock OUT)
+#   -> Receipts / partial payments -> reminders -> reports
+#   -> ORC (commission) raised against selected lines/qty, approved by Super Admin only, paid by Accounts
+#   -> The CASE (= the OAF) stays OPEN (red while ORC is unpaid) until goods invoiced, customer paid and ORC paid.
 # =============================================================================
 class OrderApproval(models.Model):
-    """Order Approval Form (OAF). Prepared by Sales from a WON quotation, then:
-    1) Purchase Manager verification (compulsory), 2) Accounts approval. Super Admin may STOP at any time."""
-    STATUS = [("DRAFT", "Draft (Sales)"), ("PENDING_ACCOUNTS", "Awaiting Accounts"),
-              ("ON_HOLD", "On Hold by Accounts"), ("PENDING_PURCHASE", "Approved - Orders to Place"),
-              ("PURCHASE_ORDER_RAISED", "Distributor PO Raised"), ("APPROVED", "Legacy Approved"),
+    """Order Approval Form (OAF) = the business "case".
+    Flow: Sales submits -> Purchase verification (compulsory) -> Accounts approval -> Purchase raises POs.
+    Super Admin may STOP at any time."""
+    STATUS = [("DRAFT", "Draft (Sales)"),
+              ("PENDING_PURCHASE", "Awaiting Purchase Verification"),
+              ("PENDING_ACCOUNTS", "Awaiting Accounts Approval"),
+              ("ON_HOLD", "On Hold by Accounts"),
+              ("APPROVED", "Approved - Distributor POs to be raised"),
+              ("PURCHASE_ORDER_RAISED", "Distributor PO(s) Raised"),
               ("REJECTED", "Rejected"), ("STOPPED", "Stopped by Super Admin")]
     number = models.CharField(max_length=40, unique=True, editable=False)
     quotation = models.ForeignKey(Quotation, on_delete=models.PROTECT, related_name="orders")
@@ -464,6 +472,36 @@ class OrderApprovalItem(models.Model):
         """Qty Accounts may invoice now: stock lines need goods received first; service lines need no receipt."""
         base = self.received_qty if self.is_stock_item else self.qty
         return max(min(base, self.qty) - self.invoiced_qty, Decimal("0"))
+
+    @property
+    def po_qty(self):
+        """Qty already placed on distributor POs (cancelled POs do not count). Several POs may share one line."""
+        return (PurchaseOrderItem.objects.filter(order_item=self).exclude(po__status="CANCELLED")
+                .aggregate(s=Sum("qty"))["s"] or Decimal("0"))
+
+    @property
+    def po_pending_qty(self):
+        """Stock qty still to be placed on a distributor PO. Service/custom lines never need a PO."""
+        if not self.is_stock_item:
+            return Decimal("0")
+        return max(self.qty - self.po_qty, Decimal("0"))
+
+    @property
+    def net_rate(self):
+        """Selling rate after discount, ex-GST."""
+        return money(self.rate * (1 - self.discount_percent / 100))
+
+    @property
+    def bl_rate(self):
+        """AURA BL (bottom line) per unit = net selling rate - actual purchase cost rate, both ex-GST.
+        Never negative: a loss-making line earns no ORC. This is the ONE place the ORC base is defined."""
+        return max(self.net_rate - self.actual_cost_rate, Decimal("0"))
+
+    @property
+    def orc_qty(self):
+        """Qty of this line already covered by a live (not rejected / cancelled) ORC."""
+        return (OrcLine.objects.filter(order_item=self, orc__status__in=Orc.LIVE)
+                .aggregate(s=Sum("qty"))["s"] or Decimal("0"))
 
     @property
     def actual_cost_rate(self):
@@ -642,6 +680,124 @@ class ReminderLog(models.Model):
 
     class Meta:
         ordering = ["-sent_at"]
+
+
+# =============================================================================
+# ORC (commission) MODULE
+#   OrcRecipient (master, PAN compulsory) -> Orc (header) -> OrcLine (selected OAF lines + qty, % of AURA BL)
+#   Super Admin approves (TDS frozen at approval) -> Accounts records OrcPayment rows against the NET payable.
+# =============================================================================
+import re as _re
+
+_PAN_RE = _re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
+
+
+def validate_pan(value):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    if not _PAN_RE.match((value or "").strip().upper()):
+        raise DjangoValidationError("Enter a valid 10-character PAN, e.g. ABCDE1234F.")
+
+
+class OrcRecipient(models.Model):
+    """ORC master: everyone who may receive an ORC. PAN is compulsory (needed for TDS filing)."""
+    name = models.CharField(max_length=200)
+    pan = models.CharField("PAN", max_length=10, unique=True, validators=[validate_pan])
+    phone = models.CharField(max_length=30, blank=True)
+    email = models.EmailField(blank=True)
+    address = models.TextField(blank=True)
+    bank_name = models.CharField(max_length=100, blank=True)
+    bank_account = models.CharField("Bank account no.", max_length=40, blank=True)
+    bank_ifsc = models.CharField("IFSC", max_length=15, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def save(self, *args, **kwargs):
+        self.pan = (self.pan or "").strip().upper()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.pan})"
+
+
+class Orc(models.Model):
+    """One ORC (commission) against ONE case (OAF) for ONE recipient."""
+    STATUS = [("DRAFT", "Draft"), ("PENDING_APPROVAL", "Awaiting Super Admin approval"), ("APPROVED", "Approved"),
+              ("REJECTED", "Rejected"), ("CANCELLED", "Cancelled")]
+    LIVE = ("DRAFT", "PENDING_APPROVAL", "APPROVED")      # statuses that still count against the case / line quantities
+    number = models.CharField(max_length=40, unique=True, editable=False)
+    order = models.ForeignKey(OrderApproval, on_delete=models.PROTECT, related_name="orcs")
+    recipient = models.ForeignKey(OrcRecipient, on_delete=models.PROTECT, related_name="orcs")
+    status = models.CharField(max_length=20, choices=STATUS, default="DRAFT", db_index=True)
+    remarks = models.TextField(blank=True)
+    # Amounts. Recomputed from the lines while DRAFT/PENDING; FROZEN when the Super Admin approves.
+    gross_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    tds_percent = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    tds_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    net_payable = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="orcs_created")
+    created_at = models.DateTimeField(auto_now_add=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="orcs_approved")
+    approved_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.CharField(max_length=300, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    @property
+    def paid(self):
+        return self.payments.aggregate(s=Sum("amount"))["s"] or Decimal("0")
+
+    @property
+    def balance(self):
+        """Net still to be paid to the recipient (only meaningful once APPROVED)."""
+        return self.net_payable - self.paid if self.status == "APPROVED" else Decimal("0")
+
+    @property
+    def is_cleared(self):
+        """True when this ORC no longer blocks case closure."""
+        if self.status in ("REJECTED", "CANCELLED"):
+            return True
+        return self.status == "APPROVED" and self.balance <= 0
+
+    def __str__(self):
+        return self.number
+
+
+class OrcLine(models.Model):
+    """ORC against a selected OAF line and quantity: amount = qty x AURA BL per unit x ORC %."""
+    orc = models.ForeignKey(Orc, on_delete=models.CASCADE, related_name="lines")
+    order_item = models.ForeignKey(OrderApprovalItem, on_delete=models.PROTECT, related_name="orc_lines")
+    qty = models.DecimalField(max_digits=10, decimal_places=2)
+    bl_rate = models.DecimalField("AURA BL per unit", max_digits=12, decimal_places=2)
+    orc_percent = models.DecimalField("ORC % of BL", max_digits=5, decimal_places=2)
+
+    @property
+    def bl_value(self):
+        return money(self.qty * self.bl_rate)
+
+    @property
+    def amount(self):
+        return money(self.bl_value * self.orc_percent / 100)
+
+
+class OrcPayment(models.Model):
+    """Accounts records each payment made to the recipient (net of TDS). Partial payments allowed."""
+    MODES = Receipt.MODES
+    orc = models.ForeignKey(Orc, on_delete=models.PROTECT, related_name="payments")
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    paid_on = models.DateField(default=date.today)
+    mode = models.CharField(max_length=12, choices=MODES, default="NEFT/RTGS")
+    reference = models.CharField("UTR / Cheque no.", max_length=80, blank=True)
+    remarks = models.CharField(max_length=200, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-paid_on", "-id"]
 
 
 # =============================================================================

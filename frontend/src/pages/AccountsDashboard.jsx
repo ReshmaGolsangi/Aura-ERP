@@ -11,10 +11,14 @@ export default function AccountsDashboard() {
   if (!d) return <p>Loading…</p>;
   return (
     <>
-      <PageHeader title="Accounts Dashboard"><button onClick={() => go('/pending-invoices')}>Pending Customer Tax Invoices</button></PageHeader>
+      <PageHeader title="Accounts Dashboard"><button onClick={() => go('/pending-invoices')}>Pending / Completed Invoices</button></PageHeader>
       <div className="grid4">
         <Kpi title="Orders to approve" value={d.awaiting_accounts_approval} sub="Purchase-verified, awaiting you" tone="amber" icon="wallet" />
         <Kpi title="Pending customer invoices" value={d.pending_orders_to_invoice} sub="Goods received, not yet billed" tone="blue" icon="bag" />
+        <Kpi title="Completed orders" value={d.completed_orders} sub="Every line fully invoiced" tone="green" icon="bag" />
+        <Kpi title="Waiting for goods" value={d.orders_waiting_for_goods} sub="Approved, distributor goods not received" tone="amber" icon="bag" />
+        <Kpi title="ORC awaiting Super Admin" value={d.orc_awaiting_approval} sub="Needs Super Admin approval" tone="pink" icon="user" />
+        <Kpi title="ORC payable balance" value={inr(d.orc_payable_balance)} sub="Approved ORC not yet paid (cases stay red)" tone="red" icon="wallet" />
         <Kpi title="Outstanding" value={inr(d.outstanding)} sub="All open instalments" tone="purple" icon="chart" />
         <Kpi title="Overdue" value={inr(d.overdue)} sub="Past due date" tone="red" icon="chart" />
         <Kpi title="Invoiced this month" value={inr(d.invoiced_this_month)} tone="teal" icon="wallet" />

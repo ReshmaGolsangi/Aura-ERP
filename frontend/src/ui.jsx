@@ -42,3 +42,29 @@ export const PageHeader = ({ title, children, sub }) => (
 );
 
 export const Empty = ({ children = 'Nothing to show.' }) => <p className="muted" style={{ padding: '14px 4px' }}>{children}</p>;
+
+// ---- Date / month / year filter used on every list and report (backend: erp/filters.py) ----
+// value = { from, to, month, year }  (all strings, '' = not set).  Call cleanParams(value) to build API params.
+export const cleanParams = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== '' && v != null));
+export function DateFilter({ value, onChange }) {
+  const set = (patch) => onChange({ ...value, ...patch });
+  // month / year are shortcuts: picking one clears the exact range so the filter is never ambiguous
+  return (
+    <div className="row datefilter">
+      <div><label>From</label><input type="date" value={value.from || ''} onChange={(e) => set({ from: e.target.value, month: '', year: '' })} /></div>
+      <div><label>To</label><input type="date" value={value.to || ''} onChange={(e) => set({ to: e.target.value, month: '', year: '' })} /></div>
+      <div><label>Month</label><input type="month" value={value.month || ''} onChange={(e) => set({ month: e.target.value, year: '', from: '', to: '' })} /></div>
+      <div><label>Year</label><input type="number" min="2000" max="2100" placeholder="YYYY" style={{ width: 90 }} value={value.year || ''} onChange={(e) => set({ year: e.target.value, month: '', from: '', to: '' })} /></div>
+      <button className="sec sm" onClick={() => onChange({ from: '', to: '', month: '', year: '' })}>Clear dates</button>
+    </div>
+  );
+}
+export const NO_DATES = { from: '', to: '', month: '', year: '' };
+
+// ---- Collapsible section (Pending / Completed ...). Native <details>, so it works with no extra code. ----
+export const Collapsible = ({ title, count, tone = 'blue', defaultOpen = false, children }) => (
+  <details className="collapse" open={defaultOpen}>
+    <summary><span>{title}</span><span className={`count-pill pill-${tone}`}>{count}</span></summary>
+    <div className="collapse-body">{children}</div>
+  </details>
+);

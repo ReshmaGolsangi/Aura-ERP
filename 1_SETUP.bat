@@ -31,8 +31,17 @@ venv\Scripts\python.exe manage.py init_env
 if errorlevel 1 goto :fail
 
 echo [4/6] Creating / updating the database...
-venv\Scripts\python.exe manage.py makemigrations erp --noinput
+rem SAFETY: copy the existing database before any upgrade. Nothing is ever deleted from your data.
+if exist "db.sqlite3" (
+  if not exist "%HERE%backups" mkdir "%HERE%backups"
+  for /f %%i in ('powershell -nologo -command "Get-Date -Format yyyyMMdd_HHmmss"') do set "TS=%%i"
+  copy "db.sqlite3" "%HERE%backups\pre_upgrade_%TS%.sqlite3" >nul
+  echo       Backup saved: backups\pre_upgrade_%TS%.sqlite3
+)
+rem Only the migrations shipped in this release are applied (no auto-generated ones).
 venv\Scripts\python.exe manage.py migrate
+if errorlevel 1 goto :fail
+venv\Scripts\python.exe manage.py check
 if errorlevel 1 goto :fail
 
 echo.

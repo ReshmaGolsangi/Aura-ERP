@@ -97,3 +97,14 @@ DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", COMPANY_EMAIL)
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 WHATSAPP_PHONE_ID = os.getenv("WHATSAPP_PHONE_ID", "")
 COMPANY_LOGO = os.getenv("COMPANY_LOGO", "")   # optional: full path to a PNG/JPG logo shown on purchase orders
+
+
+# ---- ORC (commission) rules. All values can be overridden in backend/.env ----
+# TDS applies to an ORC when its gross amount is ABOVE the threshold (rupees).
+ORC_TDS_PERCENT = os.getenv("ORC_TDS_PERCENT", "10")                 # e.g. 10 => 10% TDS
+ORC_TDS_THRESHOLD = os.getenv("ORC_TDS_THRESHOLD", "20000")          # TDS only when gross > this
+# PER_ORC      : threshold is tested on each ORC separately (default).
+# FY_AGGREGATE : threshold is tested on the recipient's total approved ORCs in the financial year.
+ORC_TDS_BASIS = os.getenv("ORC_TDS_BASIS", "PER_ORC")
+# 0 => TDS on the WHOLE gross amount once above threshold; 1 => TDS only on the part above the threshold.
+ORC_TDS_ON_EXCESS_ONLY = os.getenv("ORC_TDS_ON_EXCESS_ONLY", "0") == "1"

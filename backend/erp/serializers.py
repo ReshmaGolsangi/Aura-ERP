@@ -3,11 +3,12 @@ from django.utils.crypto import get_random_string
 from django.utils import timezone
 from rest_framework import serializers
 from django.db import transaction
+from django.db.models import Sum
 from .models import (Attendance, Branch, Customer, Department, Distributor, DistributorInvoice, DistributorInvoiceItem,
                      DistributorProduct, Employee, EmployeeDocument, LeaveApplication, LeaveType, NumberSequence,
                      OrderApproval, OrderApprovalItem, Payroll, PaymentInstallment, PerformanceReview, Product, Promotion,
                      ProformaInvoice, PurchaseOrder, PurchaseOrderItem, Quotation, QuotationItem, QuotationRevision,
-                     Receipt, ReminderLog, StockMovement, Target, TaxInvoice, TaxInvoiceItem, User)
+                     Orc, OrcLine, OrcPayment, OrcRecipient, Receipt, ReminderLog, StockMovement, Target, TaxInvoice, TaxInvoiceItem, User)
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -228,6 +229,18 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             p = it.get("product")
             if p and not auto and not DistributorProduct.objects.filter(distributor=dist, product=p).exists():
                 raise serializers.ValidationError(f"{p.code} is not in this distributor's product list.")
+            # A PO line linked to an OAF line may never push the total placed quantity above the ordered quantity.
+            oi = it.get("order_item")
+            if oi is not None:
+                if oi.order.status not in ("APPROVED", "PURCHASE_ORDER_RAISED"):
+                    raise serializers.ValidationError("POs can be linked only to Accounts-approved orders.")
+                others = PurchaseOrderItem.objects.filter(order_item=oi).exclude(po__status="CANCELLED")
+                if self.instance:
+                    others = others.exclude(po=self.instance)
+                placed = others.aggregate(s=Sum("qty"))["s"] or 0
+                if placed + it["qty"] > oi.qty:
+                    raise serializers.ValidationError(
+                        f"'{oi.description}': {oi.qty - placed:g} left to place (ordered {oi.qty:g}).")
         return data
 
     def _items(self, po, items):
@@ -287,6 +300,8 @@ class OrderItemSerializer(serializers.ModelSerializer):
     received_qty = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     invoiced_qty = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     invoiceable_qty = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    po_qty = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+    po_pending_qty = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     product_code = serializers.CharField(source="product.code", read_only=True, default="")
     is_stock_item = serializers.BooleanField(read_only=True)
 
@@ -294,7 +309,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
         model = OrderApprovalItem
         fields = ["id", "product", "product_code", "description", "hsn_sac", "qty", "rate", "discount_percent",
                   "gst_percent", "distributor", "distributor_name", "cost_rate", "taxable", "tax", "is_stock_item",
-                  "received_qty", "invoiced_qty", "invoiceable_qty"]
+                  "received_qty", "invoiced_qty", "invoiceable_qty", "po_qty", "po_pending_qty"]
 
 
 class OrderApprovalSerializer(serializers.ModelSerializer):
@@ -311,6 +326,9 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
     tax_total = serializers.DecimalField(**D)
     grand_total = serializers.DecimalField(**D)
     purchase_orders = serializers.SerializerMethodField()
+    po_pending = serializers.SerializerMethodField()
+    invoice_state = serializers.SerializerMethodField()
+    last_invoice_date = serializers.SerializerMethodField()
 
     class Meta:
         model = OrderApproval
@@ -319,7 +337,24 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
                   "prepared_by_name", "purchase_checked_by_name", "purchase_checked_at", "purchase_remarks",
                   "accounts_approved_by_name", "accounts_approved_at", "accounts_remarks", "accounts_hold_until", "accounts_hold_reason", "status_before_hold", "rejection_reason",
                   "stopped_by_name", "stop_reason", "subtotal", "tax_total", "grand_total", "items",
-                  "purchase_orders", "created_at"]
+                  "purchase_orders", "po_pending", "invoice_state", "last_invoice_date", "created_at"]
+
+    def get_po_pending(self, obj):
+        """True while any stock line still has quantity that is not on a distributor PO."""
+        return any(i.po_pending_qty > 0 for i in obj.items.all())
+
+    # invoice_state / last_invoice_date cost extra queries, so they are only computed on the Accounts queue screens
+    def get_invoice_state(self, obj):
+        if not self.context.get("with_invoice_state"):
+            return None
+        from .workflow import invoice_state
+        return invoice_state(obj)
+
+    def get_last_invoice_date(self, obj):
+        if not self.context.get("with_invoice_state"):
+            return None
+        from .workflow import last_invoice_date
+        return last_invoice_date(obj)
 
     def get_purchase_orders(self, obj):
         return [{"id": p.id, "number": p.number, "distributor": p.distributor.name, "status": p.status}
@@ -511,3 +546,61 @@ class EmployeeDocumentSerializer(_EmpNamed):
     class Meta:
         model = EmployeeDocument
         fields = "__all__"
+
+
+
+# ------------------------------------------------------------------ ORC module
+class OrcRecipientSerializer(serializers.ModelSerializer):
+    """ORC master. PAN is compulsory, upper-cased and unique."""
+
+    class Meta:
+        model = OrcRecipient
+        fields = ["id", "name", "pan", "phone", "email", "address", "bank_name", "bank_account", "bank_ifsc",
+                  "is_active", "created_at"]
+        read_only_fields = ["created_at"]
+
+    def to_internal_value(self, data):
+        # upper-case BEFORE validation so the unique check and the PAN pattern see the final value
+        data = data.copy() if hasattr(data, "copy") else dict(data)
+        if data.get("pan"):
+            data["pan"] = str(data["pan"]).strip().upper()
+        return super().to_internal_value(data)
+
+
+class OrcLineSerializer(serializers.ModelSerializer):
+    description = serializers.CharField(source="order_item.description", read_only=True)
+    bl_value = serializers.DecimalField(**D)
+    amount = serializers.DecimalField(**D)
+
+    class Meta:
+        model = OrcLine
+        fields = ["id", "order_item", "description", "qty", "bl_rate", "bl_value", "orc_percent", "amount"]
+
+
+class OrcPaymentSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(source="created_by.username", read_only=True)
+
+    class Meta:
+        model = OrcPayment
+        fields = ["id", "amount", "paid_on", "mode", "reference", "remarks", "created_by_name", "created_at"]
+
+
+class OrcSerializer(serializers.ModelSerializer):
+    lines = OrcLineSerializer(many=True, read_only=True)
+    payments = OrcPaymentSerializer(many=True, read_only=True)
+    recipient_name = serializers.CharField(source="recipient.name", read_only=True)
+    recipient_pan = serializers.CharField(source="recipient.pan", read_only=True)
+    order_number = serializers.CharField(source="order.number", read_only=True)
+    customer_name = serializers.CharField(source="order.quotation.customer.name", read_only=True)
+    status_label = serializers.CharField(source="get_status_display", read_only=True)
+    created_by_name = serializers.CharField(source="created_by.username", read_only=True)
+    approved_by_name = serializers.CharField(source="approved_by.username", read_only=True, default="")
+    paid = serializers.DecimalField(**D)
+    balance = serializers.DecimalField(**D)
+
+    class Meta:
+        model = Orc
+        fields = ["id", "number", "order", "order_number", "customer_name", "recipient", "recipient_name",
+                  "recipient_pan", "status", "status_label", "remarks", "lines", "gross_amount", "tds_percent",
+                  "tds_amount", "net_payable", "paid", "balance", "payments", "created_by_name", "created_at",
+                  "submitted_at", "approved_by_name", "approved_at", "rejection_reason"]

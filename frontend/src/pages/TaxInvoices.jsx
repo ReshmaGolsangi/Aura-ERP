@@ -1,7 +1,7 @@
 // Customer tax invoices: PDF / send, partial payments (receipts), instalment status, cancel (restores stock).
 import React, { useEffect, useState } from 'react';
 import api, { dmy, errText, inr, openPdf, sendDoc, today } from '../api';
-import { Badge, PageHeader } from '../ui.jsx';
+import { Badge, DateFilter, NO_DATES, PageHeader, cleanParams } from '../ui.jsx';
 
 export default function TaxInvoices({ me }) {
   const canEdit = ['ADMIN', 'ACCOUNTS'].includes(me.role);
@@ -9,8 +9,9 @@ export default function TaxInvoices({ me }) {
   const [open, setOpen] = useState(null);
   const [pay, setPay] = useState(null);
   const [err, setErr] = useState('');
-  const load = () => api.get('tax-invoices/').then((r) => setRows(r.data));
-  useEffect(() => { load(); }, []);
+  const [dates, setDates] = useState(NO_DATES);          // date / month / year filter on the invoice date
+  const load = () => api.get('tax-invoices/', { params: cleanParams(dates) }).then((r) => setRows(r.data));
+  useEffect(() => { load(); }, [dates]);
 
   const savePay = async () => {
     setErr('');
@@ -27,7 +28,8 @@ export default function TaxInvoices({ me }) {
 
   return (
     <>
-      <PageHeader title="Customer Tax Invoices" sub="Create new invoices from Accounts › Pending Invoices." />
+      <PageHeader title="Customer Tax Invoices" sub="Create new invoices from Accounts › Pending / Completed Invoices." />
+      <DateFilter value={dates} onChange={setDates} />
       {pay && (
         <div className="card flat"><h3>Record payment – {pay.number} (balance {inr(pay.balance)})</h3>
           <div className="grid">

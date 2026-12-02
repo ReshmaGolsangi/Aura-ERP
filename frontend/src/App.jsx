@@ -18,6 +18,9 @@ import PendingInvoices from './pages/PendingInvoices.jsx';
 import TaxInvoices from './pages/TaxInvoices.jsx';
 import Reminders from './pages/Reminders.jsx';
 import Reports from './pages/Reports.jsx';
+import Orcs from './pages/Orcs.jsx';
+import Cases from './pages/Cases.jsx';
+import OrcReports from './pages/OrcReports.jsx';
 import * as C from './configs.js';
 
 const SALES = ['SALES', 'SALES_MANAGER'];
@@ -41,14 +44,18 @@ const MENU = [
     { label: 'Distributor Invoices', to: '/distributor-invoices', roles: ['PURCHASE_MANAGER', 'ACCOUNTS'], el: (me) => <DistributorInvoices me={me} /> },
     { label: 'Stock', to: '/stock', roles: ['PURCHASE_MANAGER', 'ACCOUNTS'], el: (me) => <Stock me={me} /> }] },
   { label: 'Accounts', icon: 'wallet', items: [
-    { label: 'Pending Customer Tax Invoices', to: '/pending-invoices', roles: ['ACCOUNTS'], el: () => <PendingInvoices /> },
+    { label: 'Pending / Completed Invoices', to: '/pending-invoices', roles: ['ACCOUNTS'], el: () => <PendingInvoices /> },
     { label: 'Tax Invoices', to: '/tax-invoices', roles: [...SALES, 'ACCOUNTS'], el: (me) => <TaxInvoices me={me} /> },
     { label: 'Proforma & Receipts', to: '/billing', roles: [...SALES, 'ACCOUNTS'], el: () => <Billing /> },
-    { label: 'Payment Reminders', to: '/reminders', roles: ['ACCOUNTS'], el: () => <Reminders /> }] },
+    { label: 'Payment Reminders', to: '/reminders', roles: ['ACCOUNTS'], el: () => <Reminders /> },
+    { label: 'Cases (Open / Closed)', to: '/cases', roles: ['ACCOUNTS'], el: () => <Cases /> },
+    { label: 'ORC (Commission)', to: '/orcs', roles: ['ACCOUNTS'], el: (me) => <Orcs me={me} /> },
+    { label: 'ORC Master (PAN)', to: '/orc-master', roles: ['ACCOUNTS'], el: (me) => <CrudPage cfg={C.orcRecipientCfg} me={me} /> }] },
   { label: 'Reports', icon: 'chart', items: [
     { label: 'GST Report', to: '/reports/gst', roles: ['ACCOUNTS'], el: () => <Reports tab="gst" /> },
     { label: 'Profit Report', to: '/reports/profit', roles: ['ACCOUNTS'], el: () => <Reports tab="profit" /> },
-    { label: 'Receivables', to: '/reports/receivables', roles: ['ACCOUNTS'], el: () => <Reports tab="receivables" /> }] },
+    { label: 'Receivables', to: '/reports/receivables', roles: ['ACCOUNTS'], el: () => <Reports tab="receivables" /> },
+    { label: 'ORC Reports', to: '/reports/orc', roles: ['ACCOUNTS'], el: () => <OrcReports /> }] },
   { label: 'HR', icon: 'users', items: [
     { label: 'Employees', to: '/hr/employees', roles: ['HR'], el: (me) => <CrudPage cfg={C.hrEmployeeCfg} me={me} /> },
     { label: 'Attendance', to: '/hr/attendance', roles: ['HR'], el: (me) => <CrudPage cfg={C.attendanceCfg} me={me} /> },

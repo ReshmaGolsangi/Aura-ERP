@@ -64,6 +64,19 @@ export const distProductCfg = {
     { name: 'cost_price', label: 'Cost Price (ex-GST)', type: 'number' }],
 };
 
+// ORC master: everyone who may receive an ORC (commission). PAN is compulsory and unique.
+export const orcRecipientCfg = {
+  title: 'ORC Master (recipients with PAN)', endpoint: 'orc-recipients', editRoles: ['ACCOUNTS'],
+  columns: ['name', 'pan', 'phone', 'email', 'bank_name', 'is_active'],
+  fields: [
+    { name: 'name', label: 'Recipient Name', required: true },
+    { name: 'pan', label: 'PAN (e.g. ABCDE1234F)', required: true },
+    { name: 'phone', label: 'Phone' }, { name: 'email', label: 'Email', type: 'email' },
+    { name: 'bank_name', label: 'Bank' }, { name: 'bank_account', label: 'Bank Account No.' }, { name: 'bank_ifsc', label: 'IFSC' },
+    { name: 'address', label: 'Address', type: 'textarea' },
+    { name: 'is_active', label: 'Active', type: 'checkbox', default: true }],
+};
+
 // ------------------------------ HR ------------------------------
 const EMP = { name: 'employee', label: 'Employee', lookup: 'employees', lookupLabel: 'display_name', required: true };
 export const hrEmployeeCfg = {

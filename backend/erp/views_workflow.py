@@ -12,9 +12,9 @@ from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
-from . import workflow
+from . import filters, orc as orc_logic, workflow
 from .documents import DocMixin, tax_invoice_doc
-from .models import (DistributorInvoice, OrderApproval, Product, PurchaseOrder, Quotation, Receipt, ReminderLog,
+from .models import (DistributorInvoice, Orc, OrderApproval, Product, PurchaseOrder, Quotation, Receipt, ReminderLog,
                      StockMovement, TaxInvoice, fiscal_year, money, stock_on_hand)
 from .permissions import SALES_ROLES, need, role_of, roles, team_ids
 from .serializers import (DistributorInvoiceSerializer, OrderApprovalSerializer, ReminderLogSerializer,
@@ -27,8 +27,8 @@ ZERO = Decimal("0")
 # ============================================================ Order Approval Form
 class OrderApprovalViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
                            mixins.DestroyModelMixin, viewsets.GenericViewSet):
-    """Sales -> Accounts approve/hold/reject -> Purchase raises auto-filled distributor PO(s).
-    Department queues are status-filtered so completed handoffs disappear from the prior queue."""
+    """Sales submits -> Purchase VERIFIES -> Accounts approve/hold/reject -> Purchase raises distributor PO(s).
+    Department queues are status-filtered so completed hand-offs disappear from the previous department's queue."""
     serializer_class = OrderApprovalSerializer
     permission_classes = [roles(*SALES_ROLES, "PURCHASE_MANAGER", "ACCOUNTS")]
 
@@ -40,13 +40,16 @@ class OrderApprovalViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mixin
             .prefetch_related("items__product", "items__distributor", "purchase_orders__distributor")
         role = role_of(self.request.user)
         if role == "ADMIN":
-            return qs
-        if role == "ACCOUNTS":
-            return qs.filter(status__in=("PENDING_ACCOUNTS", "ON_HOLD"))
-        if role == "PURCHASE_MANAGER":
-            return qs.filter(status__in=("PENDING_PURCHASE", "PURCHASE_ORDER_RAISED"))
-        # Sales only sees work they can still act on; once submitted, it leaves Sales.
-        return qs.filter(quotation__owner_id__in=team_ids(self.request.user), status__in=("DRAFT", "REJECTED"))
+            pass
+        elif role == "ACCOUNTS":
+            qs = qs.filter(status__in=("PENDING_ACCOUNTS", "ON_HOLD"))
+        elif role == "PURCHASE_MANAGER":
+            qs = qs.filter(status__in=("PENDING_PURCHASE", "APPROVED", "PURCHASE_ORDER_RAISED"))
+        else:
+            # Sales only sees work they can still act on; once submitted, it leaves Sales.
+            qs = qs.filter(quotation__owner_id__in=team_ids(self.request.user), status__in=("DRAFT", "REJECTED"))
+        # optional date / month / year filter on the OAF creation date (?from= ?to= ?month= ?year=)
+        return filters.filter_qs(qs, "created_at", filters.window(self.request.query_params), is_datetime=True)
 
     def create(self, request, *args, **kwargs):
         need(request, *SALES_ROLES)
@@ -91,6 +94,17 @@ class OrderApprovalViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mixin
         need(request, "PURCHASE_MANAGER")
         return self._out(workflow.purchase_verify(self.get_object(), request.user, request.data.get("items", []),
                                                   request.data.get("remarks", "")))
+
+    @action(detail=True, methods=["post"])
+    def raise_pos(self, request, pk=None):
+        """Purchase raises distributor PO(s). Body (all optional): {lines: [{id, qty, distributor?, cost_rate?}], notes}.
+        Call it again later for the remaining quantity - one OAF can have many POs."""
+        need(request, "PURCHASE_MANAGER")
+        order = self.get_object()
+        pos = workflow.raise_purchase_orders(order, request.user, request.data.get("lines"), request.data.get("notes", ""))
+        data = self._out(order).data
+        data["created_pos"] = [{"id": p.id, "number": p.number, "distributor": p.distributor.name} for p in pos]
+        return Response(data, status=201)
 
     @action(detail=True, methods=["post"])
     def accounts_hold(self, request, pk=None):
@@ -191,27 +205,22 @@ def stock_adjust(request):
 # ============================================================ Accounts: pending list + tax invoices
 @api_view(["GET"])
 @permission_classes([roles("ACCOUNTS")])
+def invoice_queue(request):
+    """Accounts invoice queue in three collapsible groups: pending (can invoice now), waiting (goods not yet
+    received) and completed (fully invoiced). Filters: ?from= ?to= ?month=YYYY-MM ?year=YYYY."""
+    q = workflow.invoice_queue(filters.window(request.query_params))
+    ctx = {"with_invoice_state": True, "request": request}
+    ser = lambda rows: OrderApprovalSerializer(rows, many=True, context=ctx).data
+    return Response({"pending": ser(q["PENDING"]), "waiting": ser(q["WAITING"]), "completed": ser(q["COMPLETED"]),
+                     "counts": {k.lower(): len(v) for k, v in q.items()}})
+
+
+@api_view(["GET"])
+@permission_classes([roles("ACCOUNTS")])
 def pending_invoices(request):
-    """Accounts queue for received, unbilled goods and invoiceable service lines.
-    A stock line becomes invoiceable only after distributor invoice receipt posts its
-    stock IN movement. The queue is driven by received/unbilled quantities rather
-    than a single status label, to support partial receipts and older handovers.
-    """
-    out = []
-    workflow.release_expired_accounts_holds()
-    # Include the Accounts-approved Purchase queue as well as raised/legacy orders.
-    # The invoiceable_qty check below remains the decisive gate: an order cannot
-    # appear until stock has actually been received (or a service line is billable).
-    qs = OrderApproval.objects.filter(status__in=("PENDING_PURCHASE", "PURCHASE_ORDER_RAISED", "APPROVED")).select_related("quotation__customer", "quotation__owner") \
-        .prefetch_related("items__product", "items__distributor", "purchase_orders__distributor")
-    for o in qs:
-        # Do not show a Purchase-stage OAF until a linked distributor PO exists;
-        # after that, actual invoiceable quantities control queue visibility.
-        if o.status == "PENDING_PURCHASE" and not o.purchase_orders.exists():
-            continue
-        if any(i.invoiceable_qty > 0 for i in o.items.all()):
-            out.append(o)
-    return Response(OrderApprovalSerializer(out, many=True).data)
+    """Legacy flat list (pending only), kept so older screens / integrations keep working."""
+    q = workflow.invoice_queue(filters.window(request.query_params))
+    return Response(OrderApprovalSerializer(q["PENDING"], many=True, context={"with_invoice_state": True}).data)
 
 
 class TaxInvoiceViewSet(DocMixin, mixins.CreateModelMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
@@ -223,9 +232,11 @@ class TaxInvoiceViewSet(DocMixin, mixins.CreateModelMixin, mixins.ListModelMixin
     def get_queryset(self):
         qs = TaxInvoice.objects.select_related("customer", "order__quotation").prefetch_related("items", "installments", "receipts")
         u = self.request.user
-        if role_of(u) in ("ADMIN", "ACCOUNTS"):
-            return qs
-        return qs.filter(order__quotation__owner_id__in=team_ids(u))
+        if role_of(u) not in ("ADMIN", "ACCOUNTS"):
+            qs = qs.filter(order__quotation__owner_id__in=team_ids(u))
+        qs = filters.filter_qs(qs, "invoice_date", filters.window(self.request.query_params))   # date / month / year
+        status = self.request.query_params.get("status")
+        return qs.filter(status=status) if status else qs
 
     def create(self, request, *args, **kwargs):
         order = get_object_or_404(OrderApproval, pk=request.data.get("order"))
@@ -352,12 +363,16 @@ def accounts_dashboard(request):
                 overdue += out
             elif inst.due_date <= today + timedelta(days=7):
                 upcoming.append({"invoice": inv.number, "customer": inv.customer.name, "due_date": inst.due_date, "amount": out})
-    workflow.release_expired_accounts_holds()
-    pending = sum(1 for o in OrderApproval.objects.filter(status__in=("PURCHASE_ORDER_RAISED", "APPROVED")).prefetch_related("items")
-                  if any(i.invoiceable_qty > 0 for i in o.items.all()))
+    queue = workflow.invoice_queue()            # same function as the queue screen => counts always agree
+    pending = len(queue["PENDING"])
     collected = Receipt.objects.filter(received_on__gte=m0).aggregate(s=Sum("amount"))["s"] or ZERO
     return Response({
         "pending_orders_to_invoice": pending,
+        "completed_orders": len(queue["COMPLETED"]),
+        "orders_waiting_for_goods": len(queue["WAITING"]),
+        "awaiting_purchase_verification": OrderApproval.objects.filter(status="PENDING_PURCHASE").count(),
+        "orc_awaiting_approval": Orc.objects.filter(status="PENDING_APPROVAL").count(),
+        "orc_payable_balance": sum((o.balance for o in Orc.objects.filter(status="APPROVED").prefetch_related("payments")), ZERO),
         "awaiting_accounts_approval": OrderApproval.objects.filter(status="PENDING_ACCOUNTS").count(),
         "outstanding": outstanding, "overdue": overdue, "collected_this_month": collected,
         "invoiced_this_month": sum((i.grand_total for i in live.filter(invoice_date__gte=m0)), ZERO),

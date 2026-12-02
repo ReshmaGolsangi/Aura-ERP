@@ -1,19 +1,23 @@
-// OAF queue: Sales submits -> Accounts approves/holds/rejects -> Purchase selects distributors/cost and raises auto-filled POs.
+// OAF queue: Sales submits -> PURCHASE verifies (distributor + cost) -> ACCOUNTS approves/holds/rejects
+//   -> PURCHASE raises distributor PO(s): a separate step that can be repeated (several POs per OAF, partial quantities).
 // Stock increases on distributor invoice receipt and decreases on customer tax invoice issuance.
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import api, { dmy, errText, inr, today } from '../api';
-import { Badge, PageHeader } from '../ui.jsx';
+import { Badge, DateFilter, NO_DATES, PageHeader, cleanParams } from '../ui.jsx';
 
-const FLOW = [['DRAFT', 'Sales prepares'], ['PENDING_ACCOUNTS', 'Accounts review'], ['PENDING_PURCHASE', 'Purchase places order'], ['PURCHASE_ORDER_RAISED', 'Distributor PO raised']];
+const FLOW = [['DRAFT', 'Sales prepares'], ['PENDING_PURCHASE', 'Purchase verifies'], ['PENDING_ACCOUNTS', 'Accounts approves'], ['APPROVED', 'Purchase raises PO(s)']];
 const SALES = ['SALES', 'SALES_MANAGER'];
+// Which queue tab an order belongs to (Purchase sees three: verify / POs to raise / PO raised).
+const bucket = (o) => (o.status === 'PENDING_PURCHASE' ? 'VERIFY'
+  : ['APPROVED', 'PURCHASE_ORDER_RAISED'].includes(o.status) ? (o.po_pending ? 'TO_RAISE' : 'RAISED') : o.status);
 
 function Steps({ status }) {
-  const idx = status === 'APPROVED' ? FLOW.length : (status === 'ON_HOLD' ? FLOW.findIndex(([k]) => k === 'PENDING_ACCOUNTS') : FLOW.findIndex(([k]) => k === status));
+  const idx = { DRAFT: 0, PENDING_PURCHASE: 1, PENDING_ACCOUNTS: 2, ON_HOLD: 2, APPROVED: 3, PURCHASE_ORDER_RAISED: 4 }[status] ?? -1;
   const bad = ['REJECTED', 'STOPPED'].includes(status);
   return (
     <div className="steps">
-      {FLOW.map(([k, l], i) => <span key={k} className={`step ${!bad && i < idx ? 'done' : ''} ${!bad && i === idx ? (status === 'APPROVED' || status === 'PURCHASE_ORDER_RAISED' ? 'done' : 'now') : ''}`}>{i + 1}. {l}</span>)}
+      {FLOW.map(([k, l], i) => <span key={k} className={`step ${!bad && i < idx ? 'done' : ''} ${!bad && i === idx ? 'now' : ''}`}>{i + 1}. {l}</span>)}
       {status === 'ON_HOLD' && <span className="step bad">On hold by Accounts</span>}
       {bad && <span className="step bad">{status === 'REJECTED' ? 'Rejected' : 'Stopped by Super Admin'}</span>}
     </div>
@@ -30,16 +34,28 @@ function Detail({ o, me, reload, distributors, dprods, setTab }) {
   const [holdUntil, setHoldUntil] = useState(o.accounts_hold_until || today());
   const [holdReason, setHoldReason] = useState('');
   const [err, setErr] = useState('');
+  // PO raising: quantity to place NOW per line (defaults to everything still unplaced) + optional distributor / cost override
+  const poDefaults = () => o.items.filter((i) => i.is_stock_item).map((i) => ({ id: i.id, qty: Number(i.po_pending_qty), distributor: i.distributor || '', cost_rate: i.cost_rate }));
+  const [poLines, setPoLines] = useState(poDefaults());
+  useEffect(() => { setPoLines(poDefaults()); }, [o.id, o.status, o.po_pending]);
+  const setPo = (id, patch) => setPoLines(poLines.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   useEffect(() => { setLines(o.items.map((i) => ({ id: i.id, distributor: i.distributor || '', cost_rate: i.cost_rate }))); setCredit(o.credit_days); setTerms(o.payment_terms || ''); setHoldUntil(o.accounts_hold_until || today()); setHoldReason(o.accounts_hold_reason || ''); setErr(''); }, [o.id, o.status]);
 
   const act = async (path, body = {}) => {
     setErr('');
     try {
-      await api.post(`orders/${o.id}/${path}/`, body);
-      // Keep department queues aligned with the workflow transition.
-      const nextTab = { accounts_approve: me.role === 'ACCOUNTS' ? 'PENDING_ACCOUNTS' : 'PENDING_PURCHASE', accounts_hold: 'ON_HOLD', accounts_resume_hold: 'PENDING_ACCOUNTS', purchase_verify: 'PURCHASE_ORDER_RAISED' }[path] || (path === 'submit' && me.role === 'ADMIN' ? 'PENDING_ACCOUNTS' : undefined);
-      if (nextTab) setTab(nextTab);
-      if (path === 'submit') window.alert('Order Approval submitted to Accounts. It is removed from the Sales queue.');
+      const r = await api.post(`orders/${o.id}/${path}/`, body);
+      // Move the user to the queue the order has just entered / stay where the work continues.
+      const next = {
+        submit: me.role === 'ADMIN' ? 'VERIFY' : undefined,
+        purchase_verify: me.role === 'ADMIN' ? 'PENDING_ACCOUNTS' : undefined,
+        accounts_approve: me.role === 'ADMIN' ? 'TO_RAISE' : undefined,
+        accounts_hold: 'ON_HOLD', accounts_resume_hold: 'PENDING_ACCOUNTS',
+        raise_pos: r.data.po_pending ? 'TO_RAISE' : 'RAISED',
+      }[path];
+      if (next) setTab(next);
+      if (path === 'submit') window.alert('Submitted to Purchase for verification. It is removed from the Sales queue.');
+      if (path === 'raise_pos') window.alert(`Distributor PO(s) created: ${r.data.created_pos.map((p) => p.number).join(', ')}`);
       await reload();
     } catch (e) { setErr(errText(e)); }
   };
@@ -50,6 +66,7 @@ function Detail({ o, me, reload, distributors, dprods, setTab }) {
     setLine(it.id, { distributor: dist, ...(dp ? { cost_rate: dp.cost_price } : {}) });
   };
   const editingPurchase = o.status === 'PENDING_PURCHASE' && can('PURCHASE_MANAGER');
+  const raisingPo = ['APPROVED', 'PURCHASE_ORDER_RAISED'].includes(o.status) && o.po_pending && can('PURCHASE_MANAGER');
   const accountsReview = o.status === 'PENDING_ACCOUNTS' && can('ACCOUNTS');
   const accountsHold = o.status === 'ON_HOLD' && can('ACCOUNTS');
   const cost = (it) => Number(it.cost_rate) * Number(it.qty);
@@ -68,7 +85,7 @@ function Detail({ o, me, reload, distributors, dprods, setTab }) {
 
       <div className="tablewrap"><table>
         <thead><tr><th>Item</th><th className="num">Qty</th><th className="num">Sell rate</th><th className="num">Disc %</th><th className="num">Sell (ex-GST)</th><th>Distributor</th><th className="num">Cost rate</th>
-          {can('PURCHASE_MANAGER', 'ACCOUNTS') && <th className="num">Margin</th>}<th className="num">Received</th><th className="num">Invoiced</th></tr></thead>
+          {can('PURCHASE_MANAGER', 'ACCOUNTS') && <th className="num">Margin</th>}<th className="num">On POs</th><th className="num">Received</th><th className="num">Invoiced</th></tr></thead>
         <tbody>{o.items.map((it) => {
           const ln = lines.find((l) => l.id === it.id) || {};
           return (
@@ -82,14 +99,27 @@ function Detail({ o, me, reload, distributors, dprods, setTab }) {
                 ? <input type="number" step="any" value={ln.cost_rate} onChange={(e) => setLine(it.id, { cost_rate: e.target.value })} />
                 : (can('PURCHASE_MANAGER', 'ACCOUNTS') ? inr(it.cost_rate) : '-')}</td>
               {can('PURCHASE_MANAGER', 'ACCOUNTS') && <td className="num">{inr(Number(it.taxable) - (editingPurchase ? Number(ln.cost_rate || 0) * Number(it.qty) : cost(it)))}</td>}
-              <td className="num">{it.is_stock_item ? Number(it.received_qty) : '–'}</td><td className="num">{Number(it.invoiced_qty)}</td>
+              <td className="num">{it.is_stock_item ? Number(it.po_qty) : '–'}</td><td className="num">{it.is_stock_item ? Number(it.received_qty) : '–'}</td><td className="num">{Number(it.invoiced_qty)}</td>
             </tr>);
         })}
-          <tr className="tot"><td colSpan={4}>Total</td><td className="num">{inr(o.subtotal)}</td><td colSpan={can('PURCHASE_MANAGER', 'ACCOUNTS') ? 2 : 1} />{can('PURCHASE_MANAGER', 'ACCOUNTS') && <td className="num">{inr(marginTotal)}</td>}<td colSpan={2} className="muted">GST {inr(o.tax_total)} · Grand total {inr(o.grand_total)}</td></tr>
+          <tr className="tot"><td colSpan={4}>Total</td><td className="num">{inr(o.subtotal)}</td><td colSpan={can('PURCHASE_MANAGER', 'ACCOUNTS') ? 2 : 1} />{can('PURCHASE_MANAGER', 'ACCOUNTS') && <td className="num">{inr(marginTotal)}</td>}<td colSpan={3} className="muted">GST {inr(o.tax_total)} · Grand total {inr(o.grand_total)}</td></tr>
         </tbody></table></div>
 
       {o.purchase_orders.length > 0 && <p style={{ marginTop: 10 }}>Distributor PO(s) raised from this OAF: {o.purchase_orders.map((p) => <span key={p.id} style={{ marginRight: 8 }}><b>{p.number}</b> ({p.distributor}) <Badge v={p.status} /></span>)}</p>}
 
+      {raisingPo && (
+        <div className="card flat" style={{ marginTop: 10 }}>
+          <h3>Raise distributor PO(s)</h3>
+          <p className="muted">Enter the quantity to place now. One PO is created per distributor. You can come back and raise more POs for the rest.</p>
+          <div className="tablewrap"><table><thead><tr><th>Item</th><th className="num">Ordered</th><th className="num">Already on POs</th><th className="num">Still to place</th><th className="num">Place now</th><th>Distributor</th><th className="num">Cost rate</th></tr></thead>
+            <tbody>{o.items.filter((i) => i.is_stock_item && Number(i.po_pending_qty) > 0).map((it) => {
+              const pl = poLines.find((l) => l.id === it.id) || {};
+              return (<tr key={it.id}><td>{it.description}</td><td className="num">{Number(it.qty)}</td><td className="num">{Number(it.po_qty)}</td><td className="num">{Number(it.po_pending_qty)}</td>
+                <td style={{ width: 110 }}><input type="number" step="any" min="0" max={Number(it.po_pending_qty)} value={pl.qty} onChange={(e) => setPo(it.id, { qty: e.target.value })} /></td>
+                <td style={{ minWidth: 170 }}><select value={pl.distributor} onChange={(e) => setPo(it.id, { distributor: e.target.value })}>{distributors.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></td>
+                <td style={{ width: 110 }}><input type="number" step="any" value={pl.cost_rate} onChange={(e) => setPo(it.id, { cost_rate: e.target.value })} /></td></tr>);
+            })}</tbody></table></div>
+        </div>)}
       {editingPurchase && <div style={{ marginTop: 10 }}><label>Purchase remarks</label><input value={remarks} onChange={(e) => setRemarks(e.target.value)} /></div>}
       {accountsReview && (
         <div className="grid" style={{ marginTop: 10 }}>
@@ -103,11 +133,12 @@ function Detail({ o, me, reload, distributors, dprods, setTab }) {
 
       <p className="err">{err}</p>
       <div className="btns">
-        {o.status === 'DRAFT' && can(...SALES) && <><button onClick={() => act('submit')}>Submit to Accounts for approval</button>
+        {o.status === 'DRAFT' && can(...SALES) && <><button onClick={() => act('submit')}>Submit to Purchase for verification</button>
           <button className="del" onClick={async () => { if (window.confirm('Delete this draft?')) { await api.delete(`orders/${o.id}/`); reload(true); } }}>Delete draft</button></>}
-        {editingPurchase && <><button onClick={() => act('purchase_verify', { items: lines, remarks })}>Raise Distributor PO(s)</button>
+        {editingPurchase && <><button onClick={() => act('purchase_verify', { items: lines, remarks })}>Verify &amp; send to Accounts</button>
           <button className="del" onClick={() => ask('Reason for rejecting?', 'reject')}>Reject</button></>}
-        {accountsReview && <><button onClick={() => act('accounts_approve', { credit_days: credit, payment_terms: terms, remarks })}>Approve &amp; send to Purchase</button>
+        {raisingPo && <button onClick={() => act('raise_pos', { lines: poLines.filter((l) => Number(l.qty) > 0).map((l) => ({ id: l.id, qty: l.qty, distributor: l.distributor, cost_rate: l.cost_rate })) })}>Raise Distributor PO(s) for the quantities above</button>}
+        {accountsReview && <><button onClick={() => act('accounts_approve', { credit_days: credit, payment_terms: terms, remarks })}>Approve (release to Purchase for POs)</button>
           <button className="warn" onClick={() => act('accounts_hold', { hold_until: holdUntil, reason: holdReason })}>Put on Hold until date</button>
           <button className="del" onClick={() => ask('Reason for rejecting?', 'reject')}>Reject</button></>}
         {accountsHold && <button onClick={() => act('accounts_resume_hold')}>Release hold to Accounts</button>}
@@ -129,19 +160,21 @@ export default function OrderApprovals({ me }) {
   const [form, setForm] = useState(null);
   const [err, setErr] = useState('');
   const isSales = me.role === 'ADMIN' || ['SALES', 'SALES_MANAGER'].includes(me.role);
+  const [dates, setDates] = useState(NO_DATES);
+  const VERIFY = ['VERIFY', 'Purchase Verification'], TO_RAISE = ['TO_RAISE', 'POs to Raise'], RAISED = ['RAISED', 'PO(s) Raised'];
   const tabOptions = me.role === 'ACCOUNTS'
     ? [['PENDING_ACCOUNTS', 'Pending Accounts'], ['ON_HOLD', 'On Hold']]
     : me.role === 'PURCHASE_MANAGER'
-      ? [['PENDING_PURCHASE', 'Orders to Place'], ['PURCHASE_ORDER_RAISED', 'PO Raised']]
+      ? [VERIFY, TO_RAISE, RAISED]
       : me.role === 'ADMIN'
-        ? [['ALL', 'All Orders'], ['PENDING_ACCOUNTS', 'Accounts Review'], ['ON_HOLD', 'On Hold'], ['PENDING_PURCHASE', 'Orders to Place'], ['PURCHASE_ORDER_RAISED', 'PO Raised']]
+        ? [['ALL', 'All Orders'], VERIFY, ['PENDING_ACCOUNTS', 'Accounts Review'], ['ON_HOLD', 'On Hold'], TO_RAISE, RAISED]
         : [['DRAFT', 'Drafts'], ['REJECTED', 'Rejected']];
-  const [tab, setTab] = useState(me.role === 'ACCOUNTS' ? 'PENDING_ACCOUNTS' : me.role === 'PURCHASE_MANAGER' ? 'PENDING_PURCHASE' : me.role === 'ADMIN' ? 'ALL' : 'DRAFT');
-  const displayRows = tab === 'ALL' ? rows : rows.filter((r) => r.status === tab);
+  const [tab, setTab] = useState(me.role === 'ACCOUNTS' ? 'PENDING_ACCOUNTS' : me.role === 'PURCHASE_MANAGER' ? 'VERIFY' : me.role === 'ADMIN' ? 'ALL' : 'DRAFT');
+  const displayRows = tab === 'ALL' ? rows : rows.filter((r) => bucket(r) === tab);
 
-  const load = async (clear) => { const r = await api.get('orders/'); setRows(r.data); if (clear === true) setSel(null); };
+  const load = async (clear) => { const r = await api.get('orders/', { params: cleanParams(dates) }); setRows(r.data); if (clear === true) setSel(null); };
+  useEffect(() => { load(); }, [dates]);
   useEffect(() => {
-    load();
     if (['ADMIN', 'PURCHASE_MANAGER'].includes(me.role)) {
       api.get('distributors/').then((r) => setDistributors(r.data)); api.get('distributor-products/').then((r) => setDprods(r.data));
     }
@@ -161,7 +194,7 @@ export default function OrderApprovals({ me }) {
 
   return (
     <>
-      <PageHeader title="Order Approval Forms" sub="Quotation → Sales OAF → Accounts approval/hold → Purchase raises distributor PO">
+      <PageHeader title="Order Approval Forms" sub="Quotation → Sales OAF → Purchase verification → Accounts approval/hold → Purchase raises distributor PO(s)">
         {isSales && me.role !== 'ACCOUNTS' && <button onClick={() => setForm({ quotation: '', customer_po_number: '', customer_po_date: today(), credit_days: 0, payment_terms: '', project: '' })}>+ New Order Approval Form</button>}
       </PageHeader>
       {form && (
@@ -178,7 +211,8 @@ export default function OrderApprovals({ me }) {
           <p className="muted">Lines are copied from the latest revision of the quotation. Revise the quotation first if prices changed.</p>
           <p className="err">{err}</p><button onClick={create}>Create form</button> <button className="sec" onClick={() => setForm(null)}>Cancel</button>
         </div>)}
-      <div className="btns" style={{ margin: '8px 0' }}>{tabOptions.map(([value, label]) => <button key={value} className={tab === value ? '' : 'sec'} onClick={() => { setTab(value); setSel(null); }}>{label}{value !== 'ALL' ? ` (${rows.filter((r) => r.status === value).length})` : ` (${rows.length})`}</button>)}</div>
+      <div className="btns" style={{ margin: '8px 0' }}>{tabOptions.map(([value, label]) => <button key={value} className={tab === value ? '' : 'sec'} onClick={() => { setTab(value); setSel(null); }}>{label}{value !== 'ALL' ? ` (${rows.filter((r) => bucket(r) === value).length})` : ` (${rows.length})`}</button>)}</div>
+      <DateFilter value={dates} onChange={setDates} />
       <div className="card"><div className="tablewrap"><table>
         <thead><tr><th>Form no.</th><th>Customer</th><th>Quotation</th><th>Customer PO</th><th className="num">Value (ex-GST)</th><th>Status</th><th /></tr></thead>
         <tbody>{displayRows.map((r) => <tr key={r.id}><td>{r.number}</td><td>{r.customer_name}</td><td>{r.quotation_number}</td><td>{r.customer_po_number}</td>
