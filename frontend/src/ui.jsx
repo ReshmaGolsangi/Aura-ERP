@@ -47,15 +47,21 @@ export const Empty = ({ children = 'Nothing to show.' }) => <p className="muted"
 // value = { from, to, month, year }  (all strings, '' = not set).  Call cleanParams(value) to build API params.
 export const cleanParams = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== '' && v != null));
 export function DateFilter({ value, onChange }) {
-  const set = (patch) => onChange({ ...value, ...patch });
+  // Edits are held in a draft; nothing is searched until the user presses Apply.
+  const [d, setD] = React.useState(value);
+  React.useEffect(() => { setD(value); }, [value]);
+  const set = (patch) => setD({ ...d, ...patch });
+  const apply = () => onChange(d);
+  const clear = () => { setD(NO_DATES); onChange(NO_DATES); };
   // month / year are shortcuts: picking one clears the exact range so the filter is never ambiguous
   return (
     <div className="row datefilter">
-      <div><label>From</label><input type="date" value={value.from || ''} onChange={(e) => set({ from: e.target.value, month: '', year: '' })} /></div>
-      <div><label>To</label><input type="date" value={value.to || ''} onChange={(e) => set({ to: e.target.value, month: '', year: '' })} /></div>
-      <div><label>Month</label><input type="month" value={value.month || ''} onChange={(e) => set({ month: e.target.value, year: '', from: '', to: '' })} /></div>
-      <div><label>Year</label><input type="number" min="2000" max="2100" placeholder="YYYY" style={{ width: 90 }} value={value.year || ''} onChange={(e) => set({ year: e.target.value, month: '', from: '', to: '' })} /></div>
-      <button className="sec sm" onClick={() => onChange({ from: '', to: '', month: '', year: '' })}>Clear dates</button>
+      <div><label>From</label><input type="date" value={d.from || ''} onChange={(e) => set({ from: e.target.value, month: '', year: '' })} /></div>
+      <div><label>To</label><input type="date" value={d.to || ''} onChange={(e) => set({ to: e.target.value, month: '', year: '' })} /></div>
+      <div><label>Month</label><input type="month" value={d.month || ''} onChange={(e) => set({ month: e.target.value, year: '', from: '', to: '' })} /></div>
+      <div><label>Year</label><input type="number" min="2000" max="2100" placeholder="YYYY" style={{ width: 90 }} value={d.year || ''} onChange={(e) => set({ year: e.target.value, month: '', from: '', to: '' })} /></div>
+      <button className="sm" onClick={apply}>Apply</button>
+      <button className="sec sm" onClick={clear}>Clear dates</button>
     </div>
   );
 }

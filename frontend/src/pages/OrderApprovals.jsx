@@ -1,7 +1,7 @@
 // OAF queue: Sales submits -> PURCHASE verifies (distributor + cost) -> ACCOUNTS approves/holds/rejects
 //   -> PURCHASE raises distributor PO(s): a separate step that can be repeated (several POs per OAF, partial quantities).
 // Stock increases on distributor invoice receipt and decreases on customer tax invoice issuance.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import api, { dmy, errText, inr, today } from '../api';
 import { Badge, DateFilter, NO_DATES, PageHeader, cleanParams } from '../ui.jsx';
@@ -27,6 +27,8 @@ function Steps({ status }) {
 function Detail({ o, me, reload, distributors, dprods, setTab }) {
   const isAdmin = me.role === 'ADMIN';
   const can = (...r) => isAdmin || r.includes(me.role);
+  const box = useRef(null);   // bring the opened case into view
+  useEffect(() => { if (box.current) box.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, []);
   const [lines, setLines] = useState(o.items.map((i) => ({ id: i.id, distributor: i.distributor || '', cost_rate: i.cost_rate })));
   const [remarks, setRemarks] = useState('');
   const [credit, setCredit] = useState(o.credit_days);
@@ -73,7 +75,7 @@ function Detail({ o, me, reload, distributors, dprods, setTab }) {
   const marginTotal = o.items.reduce((a, i) => a + Number(i.taxable) - cost(i), 0);
 
   return (
-    <div className="card flat">
+    <div className="card flat" ref={box}>
       <h3>{o.number} · {o.customer_name} <Badge v={o.status} label={o.status_label} /></h3>
       <Steps status={o.status} />
       <p className="muted">Quotation {o.quotation_number} · Customer PO <b>{o.customer_po_number}</b> {dmy(o.customer_po_date)} · Project: {o.project || '-'} · Credit days: {o.credit_days} · Prepared by {o.prepared_by_name} (sales owner {o.owner_name})</p>
@@ -214,11 +216,11 @@ export default function OrderApprovals({ me }) {
       <div className="btns" style={{ margin: '8px 0' }}>{tabOptions.map(([value, label]) => <button key={value} className={tab === value ? '' : 'sec'} onClick={() => { setTab(value); setSel(null); }}>{label}{value !== 'ALL' ? ` (${rows.filter((r) => bucket(r) === value).length})` : ` (${rows.length})`}</button>)}</div>
       <DateFilter value={dates} onChange={setDates} />
       <div className="card"><div className="tablewrap"><table>
-        <thead><tr><th>Form no.</th><th>Customer</th><th>Quotation</th><th>Customer PO</th><th className="num">Value (ex-GST)</th><th>Status</th><th /></tr></thead>
-        <tbody>{displayRows.map((r) => <tr key={r.id}><td>{r.number}</td><td>{r.customer_name}</td><td>{r.quotation_number}</td><td>{r.customer_po_number}</td>
+        <thead><tr><th>No.</th><th>Form no.</th><th>Customer</th><th>Quotation</th><th>Customer PO</th><th className="num">Value (ex-GST)</th><th>Status</th><th /></tr></thead>
+        <tbody>{displayRows.map((r, n) => <React.Fragment key={r.id}><tr><td>{n + 1}</td><td>{r.number}</td><td>{r.customer_name}</td><td>{r.quotation_number}</td><td>{r.customer_po_number}</td>
           <td className="num">{inr(r.subtotal)}</td><td><Badge v={r.status} label={r.status_label} /></td>
-          <td><button className="sm" onClick={() => setSel(r.id)}>Open</button></td></tr>)}{displayRows.length === 0 && <tr><td colSpan={7} className="muted">No orders in this queue.</td></tr>}</tbody></table></div></div>
-      {current && <Detail key={current.id} o={current} me={me} reload={load} distributors={distributors} dprods={dprods} setTab={setTab} />}
+          <td><button className="sm" onClick={() => setSel(sel === r.id ? null : r.id)}>{sel === r.id ? 'Close' : 'Open'}</button></td></tr>
+          {sel === r.id && <tr><td colSpan={8} style={{ padding: 0 }}><Detail key={r.id} o={r} me={me} reload={load} distributors={distributors} dprods={dprods} setTab={setTab} /></td></tr>}</React.Fragment>)}{displayRows.length === 0 && <tr><td colSpan={8} className="muted">No orders in this queue.</td></tr>}</tbody></table></div></div>
     </>
   );
 }

@@ -261,7 +261,7 @@ class PurchaseOrder(models.Model):
     distributor = models.ForeignKey(Distributor, on_delete=models.PROTECT)
     status = models.CharField(max_length=10, choices=STATUS, default="DRAFT")
     # Link back to the approved Order Approval Form this PO was auto-generated from (blank for manual POs).
-    order = models.ForeignKey("OrderApproval", null=True, blank=True, on_delete=models.SET_NULL, related_name="purchase_orders")
+    order = models.ForeignKey("OrderApproval", null=True, blank=True, on_delete=models.PROTECT, related_name="purchase_orders")
     end_user = models.CharField("End-user company", max_length=200, blank=True)
     project = models.CharField("Project / subject", max_length=200, blank=True)
     order_date = models.DateField(default=date.today)
@@ -296,7 +296,7 @@ class PurchaseOrderItem(models.Model):
     qty = models.DecimalField(max_digits=10, decimal_places=2, default=1)
     rate = models.DecimalField(max_digits=12, decimal_places=2)
     gst_percent = models.DecimalField(max_digits=5, decimal_places=2, default=18)
-    order_item = models.ForeignKey("OrderApprovalItem", null=True, blank=True, on_delete=models.SET_NULL, related_name="po_items")
+    order_item = models.ForeignKey("OrderApprovalItem", null=True, blank=True, on_delete=models.PROTECT, related_name="po_items")
 
     @property
     def received_qty(self):

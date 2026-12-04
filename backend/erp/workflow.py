@@ -295,10 +295,17 @@ def raise_purchase_orders(order, user, lines=None, notes=""):
 @transaction.atomic
 def receive_distributor_invoice(po, data, user):
     """Record a distributor's invoice against a PO and INCREASE stock for catalogue products."""
+    po = PurchaseOrder.objects.select_for_update().get(pk=po.pk)   # lock: no double processing of the same PO
+    if data.get("distributor") and int(data["distributor"]) != po.distributor_id:
+        raise ValidationError("The selected PO does not belong to that distributor.")
     if po.status == "CANCELLED":
         raise ValidationError("This purchase order is cancelled.")
     if po.order_id and po.order.status == "STOPPED":
         raise ValidationError("The linked order is STOPPED by the Super Admin; goods receipt is frozen.")
+    if po.order_id and po.order.status not in ("APPROVED", "PURCHASE_ORDER_RAISED"):
+        raise ValidationError("The linked OAF is not in an approved state; goods receipt is not allowed.")
+    if all(i.qty <= i.received_qty for i in po.items.all()):
+        raise ValidationError("This PO is already fully received. Nothing is outstanding.")
     invoice_no = (data.get("invoice_no") or "").strip()
     if not invoice_no:
         raise ValidationError({"invoice_no": "Distributor invoice number is required."})
@@ -319,6 +326,8 @@ def receive_distributor_invoice(po, data, user):
         if qty > pi.qty - pi.received_qty:
             raise ValidationError(f"'{pi.description}': only {pi.qty - pi.received_qty:g} still pending on the PO.")
         rate = D(r.get("rate"), str(pi.rate))
+        if rate < 0:
+            raise ValidationError(f"'{pi.description}': rate cannot be negative.")
         DistributorInvoiceItem.objects.create(invoice=inv, po_item=pi, qty=qty, rate=rate, gst_percent=pi.gst_percent)
         if pi.product_id:
             StockMovement.objects.create(product_id=pi.product_id, qty=qty, kind="IN", created_by=user,

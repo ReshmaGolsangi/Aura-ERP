@@ -26,7 +26,7 @@ export default function PendingInvoices() {
   useEffect(() => { load(); }, [dates]);
 
   const open = (o) => setForm({
-    order: o.id, number: o.number, customer: o.customer_name, invoice_date: today(), credit_days: o.credit_days, terms: o.payment_terms || '', split: false, installments: [],
+    order: o.id, ref: o, number: o.number, customer: o.customer_name, invoice_date: today(), credit_days: o.credit_days, terms: o.payment_terms || '', split: false, installments: [],
     lines: o.items.filter((i) => Number(i.invoiceable_qty) > 0).map((i) => ({ order_item: i.id, description: i.description, max: Number(i.invoiceable_qty), qty: Number(i.invoiceable_qty), rate: Number(i.rate), disc: Number(i.discount_percent), gst: Number(i.gst_percent) })),
   });
   const setLine = (i, patch) => setForm({ ...form, lines: form.lines.map((l, k) => (k === i ? { ...l, ...patch } : l)) });
@@ -53,6 +53,7 @@ export default function PendingInvoices() {
       <DateFilter value={dates} onChange={setDates} />
       {form && (
         <div className="card flat"><h3>Generate Tax Invoice – {form.number} · {form.customer}</h3>
+          <p className="muted" style={{ marginTop: 0 }}><b>OAF:</b> {form.ref.number} · <b>Quotation:</b> {form.ref.quotation_number} (Rev {form.ref.revision_no}) · <b>Customer PO:</b> {form.ref.customer_po_number}{form.ref.customer_po_date ? ` dated ${dmy(form.ref.customer_po_date)}` : ''}<br /><b>Distributor PO(s):</b> {(form.ref.purchase_orders || []).map((p) => `${p.number} (${p.distributor}${(p.invoices || []).length ? '; inv ' + p.invoices.map((i) => i.invoice_no).join(', ') : ''})`).join('; ') || '–'}</p>
           <div className="grid">
             <div><label>Invoice date</label><input type="date" value={form.invoice_date} onChange={(e) => setForm({ ...form, invoice_date: e.target.value })} /></div>
             <div><label>Credit days</label><input type="number" value={form.credit_days} onChange={(e) => setForm({ ...form, credit_days: e.target.value })} /></div>
@@ -82,8 +83,9 @@ export default function PendingInvoices() {
       {loading && <p className="muted">Loading invoice queue…</p>}
       <Collapsible title="Pending – ready to invoice" count={q.counts.pending} tone="blue" defaultOpen>
         {q.pending.length === 0 ? <Empty>Nothing pending. Orders appear here after the distributor invoice is recorded and goods are received.</Empty> :
-          <div className="tablewrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Customer PO</th><th>Project</th><th>Ready to invoice</th><th>Credit days</th><th /></tr></thead>
-            <tbody>{q.pending.map((o) => <tr key={o.id}><td>{o.number}</td><td>{o.customer_name}</td><td>{o.customer_po_number}</td><td>{o.project}</td>
+          <div className="tablewrap"><table><thead><tr><th>OAF</th><th>Quotation / Rev</th><th>Customer</th><th>Customer PO</th><th>Distributor PO / invoice</th><th>Ready to invoice</th><th>Credit days</th><th /></tr></thead>
+            <tbody>{q.pending.map((o) => <tr key={o.id}><td>{o.number}</td><td>{o.quotation_number} / Rev {o.revision_no}</td><td>{o.customer_name}</td><td>{o.customer_po_number}</td>
+              <td>{(o.purchase_orders || []).map((p) => `${p.number}${(p.invoices || []).length ? ' / ' + p.invoices.map((i) => i.invoice_no).join(', ') : ''}`).join('; ')}</td>
               <td>{o.items.filter((i) => Number(i.invoiceable_qty) > 0).map((i) => `${i.description} × ${Number(i.invoiceable_qty)}`).join('; ')}</td>
               <td>{o.credit_days}</td><td><button className="sm" onClick={() => open(o)}>Create tax invoice</button></td></tr>)}</tbody></table></div>}
       </Collapsible>

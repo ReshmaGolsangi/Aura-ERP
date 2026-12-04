@@ -203,6 +203,10 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     items = POItemSerializer(many=True, required=False)
     distributor_name = serializers.CharField(source="distributor.name", read_only=True)
     order_number = serializers.CharField(source="order.number", read_only=True, default="")
+    quotation_number = serializers.CharField(source="order.quotation.number", read_only=True, default="")
+    revision_no = serializers.CharField(source="order.revision.rev_no", read_only=True, default="")
+    customer_po_number = serializers.CharField(source="order.customer_po_number", read_only=True, default="")
+    end_user_email = serializers.CharField(source="order.quotation.customer.email", read_only=True, default="")
     subtotal = serializers.DecimalField(**D)
     tax_total = serializers.DecimalField(**D)
     grand_total = serializers.DecimalField(**D)
@@ -210,7 +214,8 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = PurchaseOrder
         fields = ["id", "number", "distributor", "distributor_name", "status", "order_date", "expected_delivery",
-                  "reference", "end_user", "project", "order", "order_number", "notes", "terms", "items",
+                  "reference", "end_user", "project", "order", "order_number", "quotation_number", "revision_no",
+                  "customer_po_number", "end_user_email", "notes", "terms", "items",
                   "subtotal", "tax_total", "grand_total", "created_at"]
         read_only_fields = ["number", "order"]
 
@@ -316,6 +321,7 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     customer_name = serializers.CharField(source="quotation.customer.name", read_only=True)
     quotation_number = serializers.CharField(source="quotation.number", read_only=True)
+    revision_no = serializers.CharField(source="revision.rev_no", read_only=True)
     owner_name = serializers.CharField(source="quotation.owner.username", read_only=True)
     prepared_by_name = serializers.CharField(source="prepared_by.username", read_only=True)
     purchase_checked_by_name = serializers.CharField(source="purchase_checked_by.username", read_only=True, default="")
@@ -332,7 +338,7 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OrderApproval
-        fields = ["id", "number", "quotation", "quotation_number", "customer_name", "owner_name", "project",
+        fields = ["id", "number", "quotation", "quotation_number", "revision_no", "customer_name", "owner_name", "project",
                   "customer_po_number", "customer_po_date", "credit_days", "payment_terms", "status", "status_label",
                   "prepared_by_name", "purchase_checked_by_name", "purchase_checked_at", "purchase_remarks",
                   "accounts_approved_by_name", "accounts_approved_at", "accounts_remarks", "accounts_hold_until", "accounts_hold_reason", "status_before_hold", "rejection_reason",
@@ -357,7 +363,9 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
         return last_invoice_date(obj)
 
     def get_purchase_orders(self, obj):
-        return [{"id": p.id, "number": p.number, "distributor": p.distributor.name, "status": p.status}
+        return [{"id": p.id, "number": p.number, "distributor": p.distributor.name, "status": p.status,
+                 "invoices": [{"invoice_no": i.invoice_no, "invoice_date": i.invoice_date}
+                              for i in p.distributor_invoices.all()]}
                 for p in obj.purchase_orders.select_related("distributor")]
 
 
@@ -374,6 +382,7 @@ class DistributorInvoiceItemSerializer(serializers.ModelSerializer):
 class DistributorInvoiceSerializer(serializers.ModelSerializer):
     items = DistributorInvoiceItemSerializer(many=True, read_only=True)
     po_number = serializers.CharField(source="po.number", read_only=True)
+    order_number = serializers.CharField(source="po.order.number", read_only=True, default="")
     distributor_name = serializers.CharField(source="po.distributor.name", read_only=True)
     subtotal = serializers.DecimalField(**D)
     tax_total = serializers.DecimalField(**D)
@@ -381,7 +390,7 @@ class DistributorInvoiceSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = DistributorInvoice
-        fields = ["id", "po", "po_number", "distributor_name", "invoice_no", "invoice_date", "received_on", "notes",
+        fields = ["id", "po", "po_number", "order_number", "distributor_name", "invoice_no", "invoice_date", "received_on", "notes",
                   "subtotal", "tax_total", "grand_total", "items", "created_at"]
 
 
