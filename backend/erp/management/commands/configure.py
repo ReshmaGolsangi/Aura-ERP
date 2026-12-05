@@ -5,7 +5,7 @@ from erp.envfile import read_env, write_env
 
 GROUPS = {
     "company": [
-        ("COMPANY_NAME", "Company name", ""), ("COMPANY_ADDRESS", "Address (type | for a new line)", ""),
+        ("COMPANY_ADDRESS", "Address (type | for a new line)", ""),
         ("COMPANY_GSTIN", "GSTIN", ""), ("COMPANY_STATE", "Your state (e.g. Maharashtra) - decides CGST/SGST vs IGST", ""),
         ("COMPANY_EMAIL", "Company email", ""), ("COMPANY_PHONE", "Phone", ""),
         ("COMPANY_BANK", "Bank details (type | between lines)", ""), ("COMPANY_LOGO", "Logo file full path (optional, PNG/JPG)", "")],
@@ -16,7 +16,8 @@ GROUPS = {
     "whatsapp": [
         ("WHATSAPP_TOKEN", "WhatsApp Cloud API access token", "secret"), ("WHATSAPP_PHONE_ID", "WhatsApp phone number ID", "")],
 }
-TIPS = {"email": "Gmail needs an App Password (Google Account > Security > App passwords), not your normal password.",
+TIPS = {"company": "The legal display name is fixed as Aura Software Pvt Ltd. This section configures the address, GST, contact and bank details.",
+        "email": "Gmail needs an App Password (Google Account > Security > App passwords), not your normal password.",
         "whatsapp": "Leave blank to skip. Without these the Send button gives a WhatsApp chat link instead."}
 
 

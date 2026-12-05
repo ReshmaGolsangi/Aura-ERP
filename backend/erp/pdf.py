@@ -62,7 +62,7 @@ def signature_block():
                  style=[("LINEABOVE", (0, 2), (0, 2), 0.6, GREY)])
 
 
-def build_pdf(title, meta, party_title, party_lines, items, totals, blocks=(), salutation=None):
+def build_pdf(title, meta, party_title, party_lines, items, totals, blocks=(), salutation=None, title_size=16):
     # salutation = (greeting, body) is printed directly under the letterhead, BEFORE the document block.
     """meta: [(label, value)]; items: [dict(desc,hsn,qty,rate,disc,gst,amount)];
     totals: [(label, Decimal)] with the last row shown bold; blocks: [(heading, text)]."""
@@ -78,7 +78,7 @@ def build_pdf(title, meta, party_title, party_lines, items, totals, blocks=(), s
     if logo:
         left.insert(0, logo)
         left.insert(1, Spacer(1, 3))
-    right = Paragraph(f"<para align=right><b><font size=16 color='#1e3a5f'>{escape(title)}</font></b></para>", N)
+    right = Paragraph(f"<para align=right><b><font size={int(title_size)} color='#1e3a5f'>{escape(title)}</font></b></para>", N)
     el = [Table([[left, right]], colWidths=[112 * mm, 70 * mm],
                  style=[("VALIGN", (0, 0), (-1, -1), "TOP"), ("BOTTOMPADDING", (0, 0), (-1, -1), 3 * mm),
                        ("LINEBELOW", (0, 0), (-1, 0), 1.2, BLUE)]), Spacer(1, 8)]
@@ -238,7 +238,7 @@ def build_po_pdf(po_no, meta, vendor_lines, deliver_lines, items, intra_state, n
 
 # ======================= Customer Tax Invoice =======================
 def build_tax_invoice_pdf(inv_no, meta, bill_lines, ship_lines, items, intra_state, salutation=None,
-                          bank="", terms="", installments=(), cancelled=False):
+                          bank="", terms="", tds_declaration="", installments=(), cancelled=False):
     """Tax invoice layout: salutation -> invoice block (customer GST, invoice no/date, HSN, taxable value,
     GST break-up, grand total, payment terms) -> terms -> authorised signature.
     items: dicts(desc,hsn,qty,rate[effective],gst,amount[taxable]); installments: [(label, due, amount, state)]."""
@@ -314,9 +314,11 @@ def build_tax_invoice_pdf(inv_no, meta, bill_lines, ship_lines, items, intra_sta
                                  ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
                                  ("LINEBELOW", (0, 0), (-1, -1), 0.4, colors.HexColor("#e2e8f0"))]))
         el += [it_, Spacer(1, 8)]
-    for h, text in (("Bank Details", bank), ("Payment Terms & Conditions", terms)):
+    for h, text in (("Bank Details", bank), ("Terms & Conditions", terms),
+                    ("TDS Declaration", tds_declaration)):
         if text:
-            el += [Paragraph(f"<font color='#64748b' size=8>{h}</font><br/>" + escape(text).replace("\n", "<br/>"), SM), Spacer(1, 6)]
+            el += [Paragraph(f"<font color='#64748b' size=8><b>{h}</b></font><br/>" +
+                              escape(text).replace("\n", "<br/>"), SM), Spacer(1, 6)]
     el += [Spacer(1, 10), signature_block(), Spacer(1, 8),
            Paragraph("<font color='#64748b'>This is a computer-generated document.</font>", SM)]
     doc.build(el)

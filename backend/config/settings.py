@@ -1,5 +1,6 @@
 """Settings. Override via environment variables for production."""
 import os
+from email.utils import formataddr, parseaddr
 from datetime import timedelta
 from pathlib import Path
 
@@ -73,8 +74,10 @@ SIMPLE_JWT = {"ACCESS_TOKEN_LIFETIME": timedelta(hours=12)}
 COMPANY_PREFIX = os.getenv("COMPANY_PREFIX", "AUR")   # numbers look like AUR/QT/2026-27/0001
 DEFAULT_GST = 18
 
-# ---- Company details printed on every PDF (override with env vars) ----
-COMPANY_NAME = os.getenv("COMPANY_NAME", "Aura Software")
+# ---- Company details printed on every PDF ----
+# The registered legal display name is fixed; contact, address and tax details remain configurable.
+# Fixed legal display name: legacy environment values must not appear on documents.
+COMPANY_NAME = "Aura Software Pvt Ltd"
 COMPANY_ADDRESS = os.getenv("COMPANY_ADDRESS", "Your address line 1\nCity, State - PIN")
 COMPANY_GSTIN = os.getenv("COMPANY_GSTIN", "27XXXXXXXXXXXXX")
 COMPANY_STATE = os.getenv("COMPANY_STATE", "Maharashtra")   # decides CGST+SGST vs IGST
@@ -91,7 +94,32 @@ if os.getenv("EMAIL_HOST"):
     EMAIL_USE_TLS = not EMAIL_USE_SSL
 else:
     EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
-DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", COMPANY_EMAIL)
+# Preserve the configured SMTP mailbox, but standardise the sender display name.
+_sender_config = os.getenv("DEFAULT_FROM_EMAIL", COMPANY_EMAIL).strip()
+_sender_address = parseaddr(_sender_config)[1] or _sender_config
+DEFAULT_FROM_EMAIL = formataddr((COMPANY_NAME, _sender_address)) if _sender_address else COMPANY_NAME
+
+# Standard document wording. Have final wording reviewed by the company's CA/legal adviser.
+QUOTATION_STANDARD_TERMS = """1. Quotation validity: This proposal is valid for the period/date stated in the quotation. Prices and availability may be revised after expiry.
+2. Taxes: Prices are exclusive of GST and other statutory levies unless expressly stated. Applicable taxes will be charged at the rates in force on the date of supply/invoice.
+3. Payment: Payment shall be made as per the payment terms stated in this quotation. Unless otherwise agreed in writing, order processing and license activation will commence after receipt of the agreed payment and required customer details.
+4. Order acceptance: Orders are subject to written acceptance by Aura Software Pvt Ltd and confirmation of product/license availability by the respective OEM or distributor.
+5. License and subscription: Software licenses, subscriptions, renewals and usage rights are governed by the applicable OEM/end-user license agreement and product policies.
+6. Cancellation and refund: Once a software license, subscription or service has been provisioned/activated or an order has been placed with the OEM/distributor, cancellation, change or refund is subject to the OEM/distributor policy and applicable law.
+7. Customer information: The customer is responsible for the accuracy of its legal name, billing address, GSTIN, purchase order and license activation email ID. Changes after order processing may not be possible or may involve additional charges/delay.
+8. Scope: This quotation covers only the products, quantities and services specifically listed. Any additional products, services, customization, training or work will be quoted separately.
+9. Support and warranty: Product warranty, updates and technical support, where applicable, will be provided in accordance with the relevant OEM policy and the scope stated in this quotation.
+10. Force majeure: Delays caused by events beyond reasonable control, including OEM/distributor delays, outages or government restrictions, will not constitute a breach to the extent permitted by applicable law.
+11. Acceptance: A customer purchase order or written acceptance referencing this quotation/revision will constitute acceptance of the stated scope, prices and terms, subject to applicable law."""
+
+TAX_INVOICE_STANDARD_TERMS = """1. Payment is due on or before the due date mentioned on this invoice, unless otherwise agreed in writing.
+2. Please quote the invoice number in all payment correspondence and remittance advice.
+3. Any discrepancy in the invoice should be brought to our attention promptly so that it can be reviewed and corrected in accordance with applicable law.
+4. Software license and subscription usage is governed by the applicable OEM/end-user license agreement.
+5. This invoice is subject to applicable Indian laws and GST provisions."""
+
+TAX_INVOICE_TDS_DECLARATION = """TDS DECLARATION: Tax Deducted at Source (TDS), wherever applicable, should be deducted and deposited strictly in accordance with the applicable provisions of the Income-tax Act, 1961 and rules thereunder. Please use the correct PAN of the deductee and provide the TDS certificate (Form 16A or other prescribed certificate, as applicable) within the statutory timelines. Where the applicable law permits exclusion of separately indicated GST from the TDS base, the deduction should be computed accordingly. Any short deduction, non-deposit or delay in furnishing the certificate arising from the deductor's non-compliance will remain the deductor's responsibility."""
+
 
 # ---- WhatsApp Cloud API (Meta). Leave blank => app gives a click-to-chat link instead ----
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")

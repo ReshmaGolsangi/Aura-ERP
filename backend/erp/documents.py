@@ -60,13 +60,25 @@ def salutation(kind, party_obj, subject):
 
 def quotation_doc(q):
     r = q.latest_revision
+    # Use product master names where available; fall back to the line description for custom items.
+    product_names = []
+    for line in r.items.select_related("product").all():
+        name = (line.product.name if line.product_id and line.product else line.description) or "PRODUCT"
+        if name not in product_names:
+            product_names.append(name.strip())
+    heading_products = " + ".join(product_names) or (r.subject or "PRODUCT")
+    proposal_heading = f"PROPOSAL FOR {heading_products} REVISION R{r.rev_no}".upper()
+    terms = (r.terms or "").strip()
+    # Replace the old one-line default, but preserve user-entered/custom terms.
+    if not terms or terms == "Payment: 100% advance. Prices are exclusive of GST unless stated.":
+        terms = settings.QUOTATION_STANDARD_TERMS
     totals = [("Sub Total", r.subtotal)] + tax_lines(r.tax_total, q.customer.state) + [("Total", r.grand_total)]
-    pdf = build_pdf("QUOTATION",
+    pdf = build_pdf(proposal_heading,
         [("Quotation No", q.number), ("Revision", f"R{r.rev_no}"), ("Date", r.created_at.strftime("%d-%m-%Y")),
          ("Valid till", (r.created_at + timedelta(days=15)).strftime("%d-%m-%Y")), ("Sales person", q.owner.get_full_name() or q.owner.username)],
         "Quote To", party(q.customer), _items(r.items.all()), totals,
-        [("Terms & Conditions", r.terms), ("Notes", r.notes)],
-        salutation=salutation("quotation", q.customer, r.subject))
+        [("Terms & Conditions", terms), ("Notes", r.notes)],
+        salutation=salutation("quotation", q.customer, r.subject), title_size=13)
     return dict(filename=_safe(f"{q.number}-R{r.rev_no}") + ".pdf", pdf=pdf, email=q.customer.email, phone=q.customer.phone,
                 subject=f"Quotation {q.number} (R{r.rev_no}) from {settings.COMPANY_NAME}",
                 body=f"Dear {q.customer.contact_person or q.customer.name},\n\nGreetings from {settings.COMPANY_NAME}. As discussed, please find quotation {q.number} (R{r.rev_no}) attached for your review. Kindly let us know if you need any clarification.\n\nWarm regards,\n{settings.COMPANY_NAME}")
@@ -126,6 +138,11 @@ def tax_invoice_doc(inv):
         state = "Paid" if out <= 0 else ("Overdue" if inst.due_date < today else "Pending")
         sched.append((inst.label or f"Instalment {inst.seq}", inst.due_date.strftime("%d-%m-%Y"), inst.amount, state))
     o = inv.order
+    custom_invoice_terms = (inv.terms or "").strip()
+    invoice_terms = "\n\n".join(part for part in (
+        f"Payment terms: {custom_invoice_terms}" if custom_invoice_terms else "",
+        settings.TAX_INVOICE_STANDARD_TERMS,
+    ) if part)
     pdf = build_tax_invoice_pdf(
         inv.number,
         [("Invoice Date", inv.invoice_date.strftime("%d/%m/%Y")), ("Due Date", inv.due_date.strftime("%d/%m/%Y")),
@@ -135,7 +152,8 @@ def tax_invoice_doc(inv):
         party(c),
         [c.name, c.address, f"GSTIN: {c.gstin}" if c.gstin else ""],
         items, intra, salutation=salutation("invoice", c, inv.project),
-        bank=settings.COMPANY_BANK.replace("|", "\n"), terms=inv.terms, installments=sched,
+        bank=settings.COMPANY_BANK.replace("|", "\n"), terms=invoice_terms,
+        tds_declaration=settings.TAX_INVOICE_TDS_DECLARATION, installments=sched,
         cancelled=inv.status == "CANCELLED")
     return dict(filename=_safe(inv.number) + ".pdf", pdf=pdf, email=c.email, phone=c.phone,
                 subject=f"Tax Invoice {inv.number} from {settings.COMPANY_NAME}",
