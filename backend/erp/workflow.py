@@ -51,6 +51,8 @@ def notify_roles(roles, subject, body):
 @transaction.atomic
 def create_order(quotation, user, data):
     """Create an Order Approval Form from a WON quotation (snapshots the latest revision's lines)."""
+    if "orc_applicable" not in data:
+        raise ValidationError({"orc_applicable": "Select whether ORC is applicable (Yes or No)."})
     if quotation.status != "WON":
         raise ValidationError("Mark the quotation as WON (customer PO received) before preparing the Order Approval Form.")
     if not (data.get("customer_po_number") or "").strip():
@@ -62,7 +64,9 @@ def create_order(quotation, user, data):
         number=NumberSequence.next("OAF", "OAF"), quotation=quotation, revision=rev,
         project=data.get("project") or rev.subject or "", customer_po_number=data["customer_po_number"].strip(),
         customer_po_date=data.get("customer_po_date") or None, credit_days=int(data.get("credit_days") or 0),
-        payment_terms=data.get("payment_terms") or "", prepared_by=user)
+        payment_terms=data.get("payment_terms") or "",
+        orc_applicable=str(data.get("orc_applicable", False)).lower() in ("true", "1", "yes"),
+        prepared_by=user)
     for it in rev.items.all():
         OrderApprovalItem.objects.create(
             order=order, product=it.product, description=it.description, hsn_sac=it.hsn_sac, qty=it.qty,
@@ -85,11 +89,35 @@ def _require_status(order, *allowed):
 def submit_order(order, user):
     """Step 1: Sales submits the OAF. It goes to PURCHASE for verification (Accounts is not involved yet)."""
     _require_status(order, "DRAFT")
-    order.status = "PENDING_PURCHASE"
     order.rejection_reason = ""
-    order.save()
-    notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} awaits Purchase verification",
-                 f"{order.customer.name} / {order.project}\nCustomer PO: {order.customer_po_number}\nPrepared by {user.username}.")
+    if order.orc_applicable:
+        if not isinstance(order.orc_declaration, dict) or not order.orc_declaration.get("lines"):
+            raise ValidationError("Complete and save the ORC Declaration before submitting this OAF for Super Admin approval.")
+        order.status = "PENDING_ORC_APPROVAL"
+        order.save()
+        notify_roles(["ADMIN"], f"Order Approval {order.number} awaits Super Admin ORC approval",
+                     f"{order.customer.name} / {order.project}\nCustomer PO: {order.customer_po_number}\nSubmitted by {user.username}.")
+    else:
+        order.status = "PENDING_PURCHASE"
+        order.save()
+        notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} awaits Purchase verification",
+                     f"{order.customer.name} / {order.project}\nCustomer PO: {order.customer_po_number}\nPrepared by {user.username}.")
+    return order
+
+
+@transaction.atomic
+def approve_orc_gate(order, user, remarks=""):
+    """Super Admin approval gate: ORC Yes OAFs enter Purchase only after approval."""
+    _require_status(order, "PENDING_ORC_APPROVAL")
+    if not order.orc_applicable or not (order.orc_declaration or {}).get("lines"):
+        raise ValidationError("A saved ORC declaration is required for this approval.")
+    order.orc_approved_by = user
+    order.orc_approved_at = timezone.now()
+    order.orc_approval_remarks = (remarks or "").strip()
+    order.status = "PENDING_PURCHASE"
+    order.save(update_fields=["orc_approved_by", "orc_approved_at", "orc_approval_remarks", "status", "updated_at"])
+    notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} approved for Purchase verification",
+                 f"{order.customer.name} / {order.project}\nORC approved by {user.username}.")
     return order
 
 

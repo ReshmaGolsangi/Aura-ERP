@@ -373,6 +373,7 @@ class OrderApproval(models.Model):
     Flow: Sales submits -> Purchase verification (compulsory) -> Accounts approval -> Purchase raises POs.
     Super Admin may STOP at any time."""
     STATUS = [("DRAFT", "Draft (Sales)"),
+              ("PENDING_ORC_APPROVAL", "Awaiting Super Admin ORC Approval"),
               ("PENDING_PURCHASE", "Awaiting Purchase Verification"),
               ("PENDING_ACCOUNTS", "Awaiting Accounts Approval"),
               ("ON_HOLD", "On Hold by Accounts"),
@@ -387,6 +388,13 @@ class OrderApproval(models.Model):
     customer_po_date = models.DateField(null=True, blank=True)
     credit_days = models.PositiveIntegerField(default=0, help_text="0 = payment due on invoice date.")
     payment_terms = models.TextField(blank=True)
+    # Sales declares whether this OAF has an ORC arrangement. Detailed ORC capture is a later patch.
+    orc_applicable = models.BooleanField("ORC Applicable", default=False)
+    # Sales declaration captured against this OAF; structured JSON keeps the existing ORC approval/payment module intact.
+    orc_declaration = models.JSONField(default=dict, blank=True)
+    orc_approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="orders_orc_approved")
+    orc_approved_at = models.DateTimeField(null=True, blank=True)
+    orc_approval_remarks = models.TextField(blank=True)
     status = models.CharField(max_length=24, choices=STATUS, default="DRAFT", db_index=True)
     prepared_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="orders_prepared")
     purchase_checked_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="orders_purchase_checked")

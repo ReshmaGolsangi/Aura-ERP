@@ -14,7 +14,7 @@ from rest_framework.response import Response
 
 from . import filters, orc as orc_logic, workflow
 from .documents import DocMixin, tax_invoice_doc
-from .models import (DistributorInvoice, Orc, OrderApproval, Product, PurchaseOrder, Quotation, Receipt, ReminderLog,
+from .models import (DistributorInvoice, DistributorProduct, Orc, OrderApproval, Product, PurchaseOrder, Quotation, Receipt, ReminderLog,
                      StockMovement, TaxInvoice, fiscal_year, money, stock_on_hand)
 from .permissions import SALES_ROLES, need, role_of, roles, team_ids
 from .serializers import (DistributorInvoiceSerializer, OrderApprovalSerializer, ReminderLogSerializer,
@@ -80,6 +80,102 @@ class OrderApprovalViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mixin
                 v = request.data[f]
                 v = int(v or 0) if f == "credit_days" else ((v or None) if f == "customer_po_date" else (v or ""))
                 setattr(order, f, v)
+        if "orc_declaration" in request.data:
+            if not order.orc_applicable:
+                raise ValidationError({"orc_declaration": "This OAF is not marked ORC Applicable."})
+            declaration = request.data.get("orc_declaration") or {}
+            if not isinstance(declaration, dict):
+                raise ValidationError({"orc_declaration": "Expected an ORC declaration object."})
+            recipient_type = declaration.get("recipient_type")
+            if recipient_type not in ("COMPANY", "INDIVIDUAL"):
+                raise ValidationError({"recipient_type": "Select Company or Individual."})
+            required_text = {
+                "recipient_name": "Recipient company / individual name",
+                "contact_person": "Contact person",
+                "contact_number": "Contact number",
+                "end_user_company_name": "End-user company name from customer PO",
+                "pan": "PAN",
+            }
+            clean = {}
+            for key, label in required_text.items():
+                value = str(declaration.get(key, "") or "").strip()
+                if not value:
+                    raise ValidationError({key: f"{label} is required."})
+                clean[key] = value
+            pan = clean["pan"].upper()
+            import re
+            if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
+                raise ValidationError({"pan": "Enter a valid 10-character PAN."})
+            clean["pan"] = pan
+            mode = declaration.get("payment_mode")
+            if mode not in ("CASH", "BANK_TRANSFER"):
+                raise ValidationError({"payment_mode": "Select Cash or Bank transfer."})
+            clean["payment_mode"] = mode
+            rows = declaration.get("lines") or []
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 3:
+                raise ValidationError({"lines": "Add between 1 and 3 ORC product lines."})
+            valid_items = {item.pk: item for item in order.items.select_related("product", "distributor").all()}
+            seen = set(); clean_rows = []
+            from decimal import Decimal, InvalidOperation
+            for row in rows:
+                try:
+                    item_id = int(row.get("order_item"))
+                    qty = Decimal(str(row.get("qty", "0")))
+                    orc_amount = Decimal(str(row.get("orc_amount", "0")))
+                    mode = str(row.get("purchase_price_mode", "MASTER")).upper()
+                    distributor_id = int(row.get("distributor") or 0) or None
+                except (TypeError, ValueError, InvalidOperation, AttributeError):
+                    raise ValidationError({"lines": "Each line needs a valid OAF item, quantity, purchase price source and ORC amount."})
+                item = valid_items.get(item_id)
+                if not item or item_id in seen:
+                    raise ValidationError({"lines": "Choose different product lines from this OAF only."})
+                if qty <= 0 or qty > item.qty:
+                    raise ValidationError({"lines": f"Quantity for {item.description} must be above zero and not exceed OAF quantity ({item.qty})."})
+                if orc_amount < 0:
+                    raise ValidationError({"lines": "ORC Amount cannot be negative."})
+                if mode not in ("MASTER", "MANUAL"):
+                    raise ValidationError({"lines": "Purchase price source must be Master price or Manual."})
+                if mode == "MASTER":
+                    if not item.product_id or not distributor_id:
+                        raise ValidationError({"lines": f"Select a distributor cost master for {item.description}, or choose Manual price."})
+                    master = DistributorProduct.objects.filter(distributor_id=distributor_id, product_id=item.product_id).first()
+                    if not master:
+                        raise ValidationError({"lines": f"No distributor/product cost master exists for {item.description}. Choose Manual price if this case needs an override."})
+                    purchase_rate = master.cost_price
+                else:
+                    try:
+                        purchase_rate = Decimal(str(row.get("purchase_price", "")))
+                    except (TypeError, ValueError, InvalidOperation):
+                        raise ValidationError({"lines": f"Enter a valid manual purchase price for {item.description}."})
+                    if purchase_rate < 0:
+                        raise ValidationError({"lines": f"Manual purchase price for {item.description} cannot be negative."})
+                gross_sales = money(qty * item.net_rate)
+                gross_purchase = money(qty * purchase_rate)
+                gross_bl = gross_sales - gross_purchase
+                if gross_bl <= 0 and orc_amount > 0:
+                    raise ValidationError({"lines": f"ORC Amount for {item.description} must be zero because Aura Gross BL is not positive ({gross_bl})."})
+                if gross_bl > 0 and orc_amount > gross_bl:
+                    raise ValidationError({"lines": f"ORC Amount for {item.description} cannot exceed Aura Gross BL ({gross_bl})."})
+                orc_pct = money((orc_amount / gross_bl) * 100) if gross_bl > 0 else Decimal("0.00")
+                seen.add(item_id)
+                clean_rows.append({
+                    "order_item": item_id, "qty": str(qty), "distributor": distributor_id,
+                    "purchase_price_mode": mode, "purchase_price": str(money(purchase_rate)),
+                    "orc_amount": str(money(orc_amount)), "aura_gross_sales_price": str(gross_sales),
+                    "aura_gross_purchase_price": str(gross_purchase), "aura_gross_bl": str(money(gross_bl)),
+                    "aura_bl_after_orc": str(money(gross_bl - orc_amount)), "orc_percent": str(orc_pct),
+                })
+            clean["lines"] = clean_rows
+            clean["totals"] = {
+                "aura_gross_sales_price": str(money(sum((Decimal(x["aura_gross_sales_price"]) for x in clean_rows), Decimal("0")))),
+                "aura_gross_purchase_price": str(money(sum((Decimal(x["aura_gross_purchase_price"]) for x in clean_rows), Decimal("0")))),
+                "aura_gross_bl": str(money(sum((Decimal(x["aura_gross_bl"]) for x in clean_rows), Decimal("0")))),
+                "orc_amount": str(money(sum((Decimal(x["orc_amount"]) for x in clean_rows), Decimal("0")))),
+                "aura_bl_after_orc": str(money(sum((Decimal(x["aura_bl_after_orc"]) for x in clean_rows), Decimal("0")))),
+            }
+            total_bl = Decimal(clean["totals"]["aura_gross_bl"])
+            clean["totals"]["orc_percent"] = str(money(Decimal(clean["totals"]["orc_amount"]) / total_bl * 100)) if total_bl > 0 else "0.00"
+            order.orc_declaration = clean
         order.save()
         return self._out(order)
 
@@ -87,6 +183,13 @@ class OrderApprovalViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mixin
     def submit(self, request, pk=None):
         need(request, *SALES_ROLES)
         return self._out(workflow.submit_order(self.get_object(), request.user))
+
+    @action(detail=True, methods=["post"])
+    def approve_orc(self, request, pk=None):
+        """Only the Super Admin can release an ORC-applicable OAF to Purchase verification."""
+        if role_of(request.user) != "ADMIN":
+            raise ValidationError("Only the Super Admin can approve an ORC-applicable OAF.")
+        return self._out(workflow.approve_orc_gate(self.get_object(), request.user, request.data.get("remarks", "")))
 
     @action(detail=True, methods=["post"])
     def purchase_verify(self, request, pk=None):
