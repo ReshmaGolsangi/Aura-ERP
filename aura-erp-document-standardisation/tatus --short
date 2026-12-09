@@ -1,9 +1,0 @@
-warning: in the working copy of 'frontend/src/pages/DistributorInvoices.jsx', LF will be replaced by CRLF the next time Git touches it
- backend/erp/models.py                      |  4 [32m+[m[31m-[m
- backend/erp/serializers.py                 | 17 [32m+++++++[m[31m--[m
- backend/erp/workflow.py                    |  9 [32m+++++[m
- frontend/src/pages/DistributorInvoices.jsx | 60 [32m+++++++++++++++++++++[m[31m---------[m
- frontend/src/pages/OrderApprovals.jsx      | 14 [32m++++[m[31m---[m
- frontend/src/pages/PendingInvoices.jsx     |  8 [32m++[m[31m--[m
- frontend/src/ui.jsx                        | 18 [32m++++++[m[31m---[m
- 7 files changed, 92 insertions(+), 38 deletions(-)

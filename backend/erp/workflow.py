@@ -16,7 +16,7 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from .models import (DistributorInvoice, DistributorInvoiceItem, NumberSequence, OrderApproval,
+from .models import (DistributorInvoice, DistributorInvoiceItem, DistributorProduct, NumberSequence, OrderApproval,
                      OrderApprovalItem, PaymentInstallment, PurchaseOrder, PurchaseOrderItem, ReminderLog,
                      StockMovement, TaxInvoice, TaxInvoiceItem, User, money, stock_on_hand)
 
@@ -92,10 +92,10 @@ def submit_order(order, user):
     order.rejection_reason = ""
     if order.orc_applicable:
         if not isinstance(order.orc_declaration, dict) or not order.orc_declaration.get("lines"):
-            raise ValidationError("Complete and save the ORC Declaration before submitting this OAF for Super Admin approval.")
-        order.status = "PENDING_ORC_APPROVAL"
+            raise ValidationError("Complete and save the ORC Declaration before submitting this OAF for Purchase preparation.")
+        order.status = "PENDING_ORC_PURCHASE"
         order.save()
-        notify_roles(["ADMIN"], f"Order Approval {order.number} awaits Super Admin ORC approval",
+        notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} awaits Purchase ORC preparation",
                      f"{order.customer.name} / {order.project}\nCustomer PO: {order.customer_po_number}\nSubmitted by {user.username}.")
     else:
         order.status = "PENDING_PURCHASE"
@@ -106,11 +106,159 @@ def submit_order(order, user):
 
 
 @transaction.atomic
+def save_orc_declaration(order, user, declaration):
+    """Save Sales-only ORC declaration data while the OAF is still a Draft.
+
+    Purchase-only distributor and price fields are deliberately discarded here.
+    """
+    import re
+
+    _require_status(order, "DRAFT")
+    if not order.orc_applicable:
+        raise ValidationError("ORC declaration is available only when ORC Applicable is Yes.")
+    if not isinstance(declaration, dict):
+        raise ValidationError("Invalid ORC declaration.")
+
+    recipient_type = str(declaration.get("recipient_type") or "").upper()
+    if recipient_type not in ("COMPANY", "INDIVIDUAL"):
+        raise ValidationError({"recipient_type": "Select Company or Individual."})
+    required = ("recipient_name", "contact_person", "contact_number", "end_user_company_name", "pan", "payment_mode")
+    clean = {"recipient_type": recipient_type}
+    for key in required:
+        value = str(declaration.get(key) or "").strip()
+        if not value:
+            raise ValidationError({key: "This field is required."})
+        clean[key] = value
+    clean["pan"] = clean["pan"].upper()
+    if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", clean["pan"]):
+        raise ValidationError({"pan": "Enter a valid 10-character PAN."})
+    if clean["payment_mode"] not in ("BANK_TRANSFER", "CASH", "UPI", "CHEQUE"):
+        raise ValidationError({"payment_mode": "Select a valid payment mode."})
+
+    rows = declaration.get("lines")
+    if not isinstance(rows, list) or not rows:
+        raise ValidationError({"lines": "Add at least one ORC item."})
+    items = {str(i.pk): i for i in order.items.all()}
+    clean_lines, seen = [], set()
+    for row in rows:
+        try:
+            item_id = str(int(row.get("order_item")))
+            qty = D(row.get("qty"))
+            amount = D(row.get("orc_amount"))
+        except (AttributeError, TypeError, ValueError):
+            raise ValidationError("Each ORC line must identify an OAF item, quantity and ORC amount.")
+        item = items.get(item_id)
+        if not item or item_id in seen:
+            raise ValidationError("Select each valid OAF item only once in the ORC declaration.")
+        if qty <= 0 or qty > item.qty:
+            raise ValidationError({"qty": f"ORC quantity for '{item.description}' must be above zero and cannot exceed the OAF quantity."})
+        if amount <= 0:
+            raise ValidationError({"orc_amount": "ORC amount must be greater than zero for each selected ORC item."})
+        clean_lines.append({"order_item": item.pk, "qty": str(qty), "orc_amount": str(amount)})
+        seen.add(item_id)
+
+    clean["lines"] = clean_lines
+    order.orc_declaration = clean
+    order.save(update_fields=["orc_declaration", "updated_at"])
+    return order
+
+
+@transaction.atomic
+def prepare_orc_for_approval(order, user, rows):
+    """Purchase selects distributor and case-only purchase price before Super Admin approval."""
+    from decimal import Decimal
+
+    _require_status(order, "PENDING_ORC_PURCHASE")
+    if not order.orc_applicable:
+        raise ValidationError("This OAF is not marked ORC applicable.")
+    declaration = dict(order.orc_declaration or {})
+    declared = declaration.get("lines") or []
+    if not declared:
+        raise ValidationError("Sales ORC declaration is missing.")
+    if not isinstance(rows, list):
+        raise ValidationError("Purchase ORC lines must be a list.")
+    supplied = {str(r.get("order_item")): r for r in rows if isinstance(r, dict)}
+    if len(supplied) != len(rows) or set(supplied) != {str(r["order_item"]) for r in declared}:
+        raise ValidationError("Purchase must complete distributor and price details for every declared ORC item.")
+
+    item_map = {str(i.pk): i for i in order.items.select_related("product")}
+    final_lines = []
+    for line in declared:
+        item_id = str(line["order_item"])
+        item = item_map.get(item_id)
+        row = supplied[item_id]
+        if not item or not item.product_id:
+            raise ValidationError("ORC can be prepared only for catalogue product lines.")
+        try:
+            distributor_id = int(row.get("distributor"))
+            master = DistributorProduct.objects.select_related("distributor").get(
+                distributor_id=distributor_id, product_id=item.product_id)
+        except (TypeError, ValueError, DistributorProduct.DoesNotExist):
+            raise ValidationError({"distributor": f"Select a distributor with a Product Master price for '{item.description}'."})
+        master_price = D(master.cost_price)
+        mode = str(row.get("purchase_price_mode") or "MASTER").upper()
+        if mode in ("MANUAL", "OVERRIDE"):
+            mode = "OVERRIDE"
+            effective_price = D(row.get("purchase_price"))
+            if effective_price <= 0:
+                raise ValidationError({"purchase_price": f"Enter a positive OAF-only override for '{item.description}'."})
+        elif mode == "MASTER":
+            effective_price = master_price
+        else:
+            raise ValidationError({"purchase_price_mode": "Use MASTER or OVERRIDE."})
+        if effective_price <= 0:
+            raise ValidationError({"purchase_price": f"Purchase price for '{item.description}' must be above zero."})
+
+        qty = D(line.get("qty"))
+        orc_amount = D(line.get("orc_amount"))
+        sales_unit = D(item.rate) * (Decimal("1") - D(item.discount_percent) / Decimal("100"))
+        gross_sales = (sales_unit * qty).quantize(Decimal("0.01"))
+        gross_purchase = (effective_price * qty).quantize(Decimal("0.01"))
+        gross_bl = gross_sales - gross_purchase
+        if gross_bl <= 0:
+            raise ValidationError({"purchase_price": f"Aura Gross BL must be positive for '{item.description}'. Check the distributor price."})
+        if orc_amount > gross_bl:
+            raise ValidationError({"orc_amount": f"ORC amount cannot exceed Aura Gross BL for '{item.description}'."})
+        orc_percent = (orc_amount / gross_bl * Decimal("100")).quantize(Decimal("0.01"))
+        net_bl = gross_bl - orc_amount
+
+        # These fields belong to this OAF line only. DistributorProduct.cost_price is never updated.
+        item.distributor_id = distributor_id
+        item.cost_rate = effective_price
+        item.save(update_fields=["distributor", "cost_rate"])
+        final_lines.append({
+            **line, "distributor": distributor_id, "distributor_name": master.distributor.name,
+            "master_purchase_price": str(master_price), "purchase_price_mode": mode,
+            "purchase_price": str(effective_price), "gross_sales_price": str(gross_sales),
+            "gross_purchase_price": str(gross_purchase), "gross_bl": str(gross_bl),
+            "orc_percent": str(orc_percent), "net_bl": str(net_bl),
+        })
+
+    declaration["lines"] = final_lines
+    declaration["purchase_prepared_by"] = user.username
+    declaration["purchase_prepared_at"] = timezone.now().isoformat()
+    order.orc_declaration = declaration
+    order.save(update_fields=["orc_declaration", "updated_at"])
+    order.status = "PENDING_ORC_APPROVAL"
+    order.save(update_fields=["status", "updated_at"])
+    notify_roles(["ADMIN"], f"Order Approval {order.number} awaits Super Admin ORC approval",
+                 f"{order.customer.name} / {order.project}\nPurchase preparation completed by {user.username}.")
+    return order
+
+
+@transaction.atomic
 def approve_orc_gate(order, user, remarks=""):
-    """Super Admin approval gate: ORC Yes OAFs enter Purchase only after approval."""
+    """Super Admin approval gate: ORC Yes OAFs enter Purchase verification only after approval."""
+    if not (getattr(user, "is_superuser", False) or getattr(user, "role", "") == "ADMIN"):
+        raise ValidationError("Only the Super Admin can approve an ORC declaration.")
     _require_status(order, "PENDING_ORC_APPROVAL")
-    if not order.orc_applicable or not (order.orc_declaration or {}).get("lines"):
-        raise ValidationError("A saved ORC declaration is required for this approval.")
+    declaration = order.orc_declaration or {}
+    if not order.orc_applicable or not declaration.get("lines"):
+        raise ValidationError("A complete Purchase-prepared ORC declaration is required.")
+    for line in declaration["lines"]:
+        for key in ("distributor", "master_purchase_price", "purchase_price", "gross_bl", "orc_percent", "net_bl"):
+            if line.get(key) in (None, ""):
+                raise ValidationError(f"Purchase ORC preparation is incomplete ({key}).")
     order.orc_approved_by = user
     order.orc_approved_at = timezone.now()
     order.orc_approval_remarks = (remarks or "").strip()
@@ -118,6 +266,23 @@ def approve_orc_gate(order, user, remarks=""):
     order.save(update_fields=["orc_approved_by", "orc_approved_at", "orc_approval_remarks", "status", "updated_at"])
     notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} approved for Purchase verification",
                  f"{order.customer.name} / {order.project}\nORC approved by {user.username}.")
+    return order
+
+
+@transaction.atomic
+def reject_orc_gate(order, user, reason=""):
+    """Super Admin rejects the OAF's ORC declaration; Sales may reopen the OAF for correction."""
+    if not (getattr(user, "is_superuser", False) or getattr(user, "role", "") == "ADMIN"):
+        raise ValidationError("Only the Super Admin can reject an ORC declaration.")
+    _require_status(order, "PENDING_ORC_APPROVAL")
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValidationError("A rejection reason is required.")
+    order.status = "REJECTED"
+    order.rejection_reason = reason
+    order.rejected_by = user
+    order.save(update_fields=["status", "rejection_reason", "rejected_by", "updated_at"])
+    notify_roles(["SALES", "SALES_MANAGER"], f"Order Approval {order.number} ORC rejected", reason)
     return order
 
 
@@ -173,12 +338,18 @@ def purchase_verify(order, user, items, remarks=""):
     This is only a verification. NO distributor PO is created here (see raise_purchase_orders)."""
     _require_status(order, "PENDING_PURCHASE")
     by_id = {i.pk: i for i in order.items.select_related("product")}
+    approved_orc_lines = {int(x["order_item"]): x for x in (order.orc_declaration or {}).get("lines", [])} if order.orc_applicable else {}
     for row in items:
         it = by_id.get(int(row.get("id", 0)))
         if not it:
             raise ValidationError("Unknown order line.")
-        it.distributor_id = row.get("distributor") or None
-        it.cost_rate = D(row.get("cost_rate"))
+        proposed_distributor = row.get("distributor") or None
+        proposed_cost = D(row.get("cost_rate"))
+        locked_orc = approved_orc_lines.get(it.pk)
+        if locked_orc and (str(proposed_distributor) != str(locked_orc.get("distributor")) or proposed_cost != D(locked_orc.get("purchase_price"))):
+            raise ValidationError(f"Distributor and purchase price for ORC-approved item '{it.description}' cannot be changed after Super Admin approval.")
+        it.distributor_id = proposed_distributor
+        it.cost_rate = proposed_cost
         it.save(update_fields=["distributor", "cost_rate"])
     for it in by_id.values():
         it.refresh_from_db()
@@ -231,7 +402,20 @@ def reject_order(order, user, reason):
 def reopen_order(order, user):
     _require_status(order, "REJECTED")
     order.status = "DRAFT"
+    order.rejection_reason = ""
+    order.rejected_by = None
     order.purchase_checked_at = order.accounts_approved_at = None
+    order.orc_approved_by = None
+    order.orc_approved_at = None
+    order.orc_approval_remarks = ""
+    if order.orc_applicable and order.orc_declaration:
+        declaration = dict(order.orc_declaration)
+        declaration.pop("purchase_prepared_by", None)
+        declaration.pop("purchase_prepared_at", None)
+        for line in declaration.get("lines", []):
+            for key in ("distributor", "distributor_name", "master_purchase_price", "purchase_price_mode", "purchase_price", "gross_sales_price", "gross_purchase_price", "gross_bl", "orc_percent", "net_bl"):
+                line.pop(key, None)
+        order.orc_declaration = declaration
     order.save()
     return order
 
@@ -270,16 +454,20 @@ def raise_purchase_orders(order, user, lines=None, notes=""):
     """
     _require_status(order, "APPROVED", "PURCHASE_ORDER_RAISED")
     items = {i.pk: i for i in order.items.select_related("product", "distributor")}
+    approved_orc_lines = {int(x["order_item"]): x for x in (order.orc_declaration or {}).get("lines", [])} if order.orc_applicable else {}
     chosen = []                                   # [(order_item, qty)]
     if lines:
         for row in lines:
             it = items.get(int(row.get("id", 0)))
             if not it:
                 raise ValidationError("Unknown order line.")
-            if "distributor" in row and row["distributor"]:
-                it.distributor_id = int(row["distributor"])
-            if row.get("cost_rate") not in (None, ""):
-                it.cost_rate = D(row["cost_rate"])
+            locked_orc = approved_orc_lines.get(it.pk)
+            proposed_distributor = int(row["distributor"]) if row.get("distributor") else it.distributor_id
+            proposed_cost = D(row["cost_rate"]) if row.get("cost_rate") not in (None, "") else it.cost_rate
+            if locked_orc and (proposed_distributor != int(locked_orc["distributor"]) or proposed_cost != D(locked_orc["purchase_price"])):
+                raise ValidationError(f"Distributor and purchase price for ORC-approved item '{it.description}' cannot be changed while raising POs.")
+            it.distributor_id = proposed_distributor
+            it.cost_rate = proposed_cost
             qty = D(row.get("qty"), str(it.po_pending_qty))
             if qty <= 0:
                 continue

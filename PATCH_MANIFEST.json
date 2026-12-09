@@ -1,0 +1,41 @@
+{
+  "patch": "AURA ERP OAF ORC workflow",
+  "date": "2026-12-09",
+  "files": [
+    {
+      "path": "README_ORC_PATCH.txt",
+      "bytes": 4152,
+      "sha256": "9b5145883f373e81d5cbefe2967ca918ab02525188215a2a27980a839afb191c"
+    },
+    {
+      "path": "backend/erp/models.py",
+      "bytes": 43436,
+      "sha256": "d7c8db944deae78a13ecc1750378cc59488dff2fc2b43dd42d6621263489baed"
+    },
+    {
+      "path": "backend/erp/workflow.py",
+      "bytes": 40257,
+      "sha256": "6b1ddfa1a7855f68b660b3d58a157ec4cfe7b4d6886e3db5e4a25abde2eb3a51"
+    },
+    {
+      "path": "backend/erp/serializers.py",
+      "bytes": 28448,
+      "sha256": "48c4d68577e5cd637ea72ed8b23236ef8aebd4d84df63bf1f8a670aa5cc61a79"
+    },
+    {
+      "path": "backend/erp/views_workflow.py",
+      "bytes": 21824,
+      "sha256": "ced0609996bcbbef41e25f4c618cff1b2381cce10d64a3f1e90bb5afea9b9ebc"
+    },
+    {
+      "path": "backend/erp/migrations/0008_oaf_orc_purchase_preparation.py",
+      "bytes": 2610,
+      "sha256": "ae1ab683a55af5c106b555e229d3761a4ee561e39ba85a33a63e22e8f3dd9c78"
+    },
+    {
+      "path": "frontend/src/pages/OrderApprovals.jsx",
+      "bytes": 34467,
+      "sha256": "0f6eba32c9a05736662e66974ef1b85ccc124200c4a9624a040f4c5eb59d5dc8"
+    }
+  ]
+}

@@ -373,6 +373,7 @@ class OrderApproval(models.Model):
     Flow: Sales submits -> Purchase verification (compulsory) -> Accounts approval -> Purchase raises POs.
     Super Admin may STOP at any time."""
     STATUS = [("DRAFT", "Draft (Sales)"),
+              ("PENDING_ORC_PURCHASE", "Awaiting Purchase ORC Preparation"),
               ("PENDING_ORC_APPROVAL", "Awaiting Super Admin ORC Approval"),
               ("PENDING_PURCHASE", "Awaiting Purchase Verification"),
               ("PENDING_ACCOUNTS", "Awaiting Accounts Approval"),
@@ -388,7 +389,7 @@ class OrderApproval(models.Model):
     customer_po_date = models.DateField(null=True, blank=True)
     credit_days = models.PositiveIntegerField(default=0, help_text="0 = payment due on invoice date.")
     payment_terms = models.TextField(blank=True)
-    # Sales declares whether this OAF has an ORC arrangement. Detailed ORC capture is a later patch.
+    # Sales declares whether this OAF has an ORC arrangement.
     orc_applicable = models.BooleanField("ORC Applicable", default=False)
     # Sales declaration captured against this OAF; structured JSON keeps the existing ORC approval/payment module intact.
     orc_declaration = models.JSONField(default=dict, blank=True)

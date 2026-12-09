@@ -321,14 +321,14 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     customer_name = serializers.CharField(source="quotation.customer.name", read_only=True)
     quotation_number = serializers.CharField(source="quotation.number", read_only=True)
-    revision_no = serializers.CharField(source="revision.rev_no", read_only=True)
     owner_name = serializers.CharField(source="quotation.owner.username", read_only=True)
     prepared_by_name = serializers.CharField(source="prepared_by.username", read_only=True)
     purchase_checked_by_name = serializers.CharField(source="purchase_checked_by.username", read_only=True, default="")
+    orc_approved_by_name = serializers.CharField(source="orc_approved_by.username", read_only=True, default="")
+    orc_declaration = serializers.JSONField(read_only=True)
     accounts_approved_by_name = serializers.CharField(source="accounts_approved_by.username", read_only=True, default="")
     stopped_by_name = serializers.CharField(source="stopped_by.username", read_only=True, default="")
     status_label = serializers.CharField(source="get_status_display", read_only=True)
-    orc_approved_by_name = serializers.CharField(source="orc_approved_by.username", read_only=True, allow_null=True)
     subtotal = serializers.DecimalField(**D)
     tax_total = serializers.DecimalField(**D)
     grand_total = serializers.DecimalField(**D)
@@ -339,13 +339,13 @@ class OrderApprovalSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = OrderApproval
-        fields = ["id", "number", "quotation", "quotation_number", "revision_no", "customer_name", "owner_name", "project",
-                  "customer_po_number", "customer_po_date", "credit_days", "payment_terms", "orc_applicable", "orc_declaration", "orc_approved_by", "orc_approved_by_name", "orc_approved_at", "orc_approval_remarks", "status", "status_label",
-                  "prepared_by_name", "purchase_checked_by_name", "purchase_checked_at", "purchase_remarks",
+        fields = ["id", "number", "quotation", "quotation_number", "customer_name", "owner_name", "project",
+                  "customer_po_number", "customer_po_date", "credit_days", "payment_terms", "status", "status_label",
+                  "prepared_by_name", "orc_applicable", "orc_declaration", "orc_approved_by_name", "orc_approved_at", "orc_approval_remarks",
+                  "purchase_checked_by_name", "purchase_checked_at", "purchase_remarks",
                   "accounts_approved_by_name", "accounts_approved_at", "accounts_remarks", "accounts_hold_until", "accounts_hold_reason", "status_before_hold", "rejection_reason",
                   "stopped_by_name", "stop_reason", "subtotal", "tax_total", "grand_total", "items",
                   "purchase_orders", "po_pending", "invoice_state", "last_invoice_date", "created_at"]
-        read_only_fields = ["orc_approved_by", "orc_approved_at", "orc_approval_remarks"]
 
     def get_po_pending(self, obj):
         """True while any stock line still has quantity that is not on a distributor PO."""
