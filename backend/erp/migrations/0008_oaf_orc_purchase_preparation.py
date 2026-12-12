@@ -29,7 +29,7 @@ def restore_pending_orc_approval(apps, schema_editor):
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("erp", "0007_alter_purchaseorder_order_and_more"),
+        ("erp", "0009_orderapproval_orc_declaration"),
     ]
 
     operations = [

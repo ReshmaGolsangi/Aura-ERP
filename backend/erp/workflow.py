@@ -18,7 +18,7 @@ from rest_framework.exceptions import ValidationError
 
 from .models import (DistributorInvoice, DistributorInvoiceItem, DistributorProduct, NumberSequence, OrderApproval,
                      OrderApprovalItem, PaymentInstallment, PurchaseOrder, PurchaseOrderItem, ReminderLog,
-                     StockMovement, TaxInvoice, TaxInvoiceItem, User, money, stock_on_hand)
+                     StockMovement, TaxInvoice, TaxInvoiceItem, User, Orc, OrcLine, OrcRecipient, Receipt, money, stock_on_hand)
 
 CENT = Decimal("0.01")
 REMINDER_PRE_DAYS = (5, 4, 3, 2)          # days before due date
@@ -248,24 +248,143 @@ def prepare_orc_for_approval(order, user, rows):
 
 @transaction.atomic
 def approve_orc_gate(order, user, remarks=""):
-    """Super Admin approval gate: ORC Yes OAFs enter Purchase verification only after approval."""
+    """Approve the OAF ORC declaration and create its approved Accounts payable."""
     if not (getattr(user, "is_superuser", False) or getattr(user, "role", "") == "ADMIN"):
         raise ValidationError("Only the Super Admin can approve an ORC declaration.")
+
+    order = OrderApproval.objects.select_for_update().get(pk=order.pk)
     _require_status(order, "PENDING_ORC_APPROVAL")
+
     declaration = order.orc_declaration or {}
-    if not order.orc_applicable or not declaration.get("lines"):
+    rows = declaration.get("lines") or []
+    payment_mode = (declaration.get("payment_mode") or "").strip().upper()
+    if payment_mode not in ("BANK_TRANSFER", "CASH", "UPI", "CHEQUE"):
+        raise ValidationError("A valid payment mode from the OAF declaration is required before ORC approval.")
+    if not order.orc_applicable or not rows:
         raise ValidationError("A complete Purchase-prepared ORC declaration is required.")
-    for line in declaration["lines"]:
-        for key in ("distributor", "master_purchase_price", "purchase_price", "gross_bl", "orc_percent", "net_bl"):
-            if line.get(key) in (None, ""):
+
+    for row in rows:
+        for key in ("distributor", "master_purchase_price", "purchase_price",
+                    "gross_bl", "orc_percent", "net_bl", "orc_amount",
+                    "order_item", "qty"):
+            if row.get(key) in (None, ""):
                 raise ValidationError(f"Purchase ORC preparation is incomplete ({key}).")
+
+    pan = (declaration.get("pan") or "").strip().upper()
+    if not pan:
+        raise ValidationError("The ORC recipient PAN is missing from the OAF declaration.")
+
+    recipient = OrcRecipient.objects.filter(pan__iexact=pan).first()
+    if not recipient:
+        raise ValidationError(f"No ORC recipient master exists for PAN {pan}.")
+    if not recipient.is_active:
+        raise ValidationError("The ORC recipient master is inactive.")
+
+    # One payable per OAF. Never silently create a second payable for the same case.
+    if Orc.objects.filter(order=order).exists():
+        raise ValidationError("An ORC payable already exists for this OAF. Duplicate creation stopped.")
+
+    prepared_lines = []
+    seen_items = set()
+    expected_gross = Decimal("0.00")
+
+    for row in rows:
+        try:
+            item_id = int(row.get("order_item"))
+        except (TypeError, ValueError):
+            raise ValidationError("An ORC declaration line has an invalid OAF item.")
+
+        item = order.items.filter(pk=item_id).first()
+        if not item:
+            raise ValidationError("An ORC declaration line refers to an item outside this OAF.")
+        if item_id in seen_items:
+            raise ValidationError("The ORC declaration contains a duplicate OAF item.")
+        seen_items.add(item_id)
+
+        qty = D(row.get("qty"))
+        pct = D(row.get("orc_percent"))
+        bl_rate = item.bl_rate
+        declared_bl = D(row.get("gross_bl"))
+        declared_amount = money(D(row.get("orc_amount")))
+
+        if qty <= 0 or qty > item.qty:
+            raise ValidationError(f"Invalid ORC quantity for '{item.description}'.")
+        if pct <= 0 or pct > 100:
+            raise ValidationError(f"Invalid ORC percentage for '{item.description}'.")
+        if bl_rate <= 0:
+            raise ValidationError(f"'{item.description}' has no positive AURA BL.")
+
+        calculated_bl = money(qty * bl_rate)
+        calculated_amount = money(calculated_bl * pct / 100)
+
+        if calculated_bl != money(declared_bl):
+            raise ValidationError(
+                f"AURA BL for '{item.description}' has changed since Purchase preparation. "
+                "Please review the OAF before approving."
+            )
+        if calculated_amount != declared_amount:
+            raise ValidationError(
+                f"ORC amount for '{item.description}' does not match its approved declaration."
+            )
+
+        prepared_lines.append((item, qty, bl_rate, pct))
+        expected_gross += calculated_amount
+
+    if expected_gross <= 0:
+        raise ValidationError("The ORC declaration has no payable amount.")
+
+    approved_at = timezone.now()
     order.orc_approved_by = user
-    order.orc_approved_at = timezone.now()
+    order.orc_approved_at = approved_at
     order.orc_approval_remarks = (remarks or "").strip()
     order.status = "PENDING_PURCHASE"
-    order.save(update_fields=["orc_approved_by", "orc_approved_at", "orc_approval_remarks", "status", "updated_at"])
-    notify_roles(["PURCHASE_MANAGER"], f"Order Approval {order.number} approved for Purchase verification",
-                 f"{order.customer.name} / {order.project}\nORC approved by {user.username}.")
+    order.save(update_fields=[
+        "orc_approved_by", "orc_approved_at", "orc_approval_remarks",
+        "status", "updated_at"
+    ])
+
+    # The OAF Super Admin approval is also the ORC approval.
+    orc = Orc.objects.create(
+        number=NumberSequence.next("ORC", "ORC", on=approved_at.date()),
+        order=order,
+        recipient=recipient,
+        approved_payment_mode=payment_mode,
+        status="APPROVED",
+        remarks=f"Created automatically from approved OAF {order.number}.",
+        created_by=user,
+        approved_by=user,
+        approved_at=approved_at,
+    )
+
+    for item, qty, bl_rate, pct in prepared_lines:
+        OrcLine.objects.create(
+            orc=orc,
+            order_item=item,
+            qty=qty,
+            bl_rate=bl_rate,
+            orc_percent=pct,
+        )
+
+    # Import locally to avoid a circular import: orc.py uses workflow notifications.
+    from .orc import recalc
+    recalc(orc, freeze=True)
+
+    if money(orc.gross_amount) != money(expected_gross):
+        raise ValidationError("The generated ORC payable does not match the approved OAF declaration.")
+    if orc.net_payable <= 0:
+        raise ValidationError("ORC net payable works out to zero; approval cannot be completed.")
+
+    notify_roles(
+        ["ACCOUNTS"],
+        f"ORC {orc.number} approved - payment due",
+        f"{recipient.name} ({recipient.pan}): case {order.number}; "
+        f"gross {orc.gross_amount}, TDS {orc.tds_amount}, net payable {orc.net_payable}."
+    )
+    notify_roles(
+        ["PURCHASE_MANAGER"],
+        f"Order Approval {order.number} approved for Purchase verification",
+        f"{order.customer.name} / {order.project}\nORC approved by {user.username}."
+    )
     return order
 
 

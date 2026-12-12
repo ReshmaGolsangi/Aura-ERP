@@ -740,6 +740,7 @@ class Orc(models.Model):
     order = models.ForeignKey(OrderApproval, on_delete=models.PROTECT, related_name="orcs")
     recipient = models.ForeignKey(OrcRecipient, on_delete=models.PROTECT, related_name="orcs")
     status = models.CharField(max_length=20, choices=STATUS, default="DRAFT", db_index=True)
+    approved_payment_mode = models.CharField(max_length=20, choices=[("BANK_TRANSFER", "Bank Transfer"), ("CASH", "Cash"), ("UPI", "UPI"), ("CHEQUE", "Cheque")], blank=True, default="")
     remarks = models.TextField(blank=True)
     # Amounts. Recomputed from the lines while DRAFT/PENDING; FROZEN when the Super Admin approves.
     gross_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)

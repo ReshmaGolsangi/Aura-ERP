@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
+from rest_framework.exceptions import ValidationError
 
 from .models import Customer, Quotation, QuotationRevision, QuotationItem, Target, User, fiscal_year
 
@@ -104,7 +105,7 @@ class WorkflowBase(TestCase):
 
     # ---- one helper per workflow step; each asserts the status the step must leave behind ----
     def submitted(self, q=None, po_no="PO-77"):
-        r = self.api(self.sales).post("/api/orders/", {"quotation": (q or self.q).id, "customer_po_number": po_no, "credit_days": 15}, format="json")
+        r = self.api(self.sales).post("/api/orders/", {"quotation": (q or self.q).id, "customer_po_number": po_no, "credit_days": 15, "orc_applicable": False}, format="json")
         self.assertEqual(r.status_code, 201, r.data)
         oid = r.data["id"]
         self.assertEqual(self.api(self.sales).post(f"/api/orders/{oid}/submit/").status_code, 200)
@@ -367,6 +368,63 @@ class OrcAndCaseTests(WorkflowBase):
         r = self.api(self.accounts).post("/api/orc-recipients/", {"name": name, "pan": pan}, format="json")
         self.assertEqual(r.status_code, 201, r.data)
         return OrcRecipient.objects.get(pk=r.data["id"])
+
+    def test_oaf_superadmin_approval_creates_one_approved_accounts_orc(self):
+        recipient = self.recipient(name="Test Recipient", pan="ABCDE1234F")
+        order = self.submitted(po_no="PO-AUTO-ORC")
+        item = order.items.get()
+
+        item.cost_rate = Decimal("70.00")
+        item.save(update_fields=["cost_rate"])
+
+        order.orc_applicable = True
+        order.status = "PENDING_ORC_APPROVAL"
+        order.orc_declaration = {
+            "pan": recipient.pan,
+            "recipient_name": recipient.name,
+            "payment_mode": "CASH",
+            "lines": [{
+                "order_item": item.id,
+                "qty": "10",
+                "distributor": self.dist.id,
+                "master_purchase_price": "70.00",
+                "purchase_price": "70.00",
+                "gross_bl": "300.00",
+                "orc_amount": "30.00",
+                "orc_percent": "10.00",
+                "net_bl": "270.00",
+            }],
+        }
+        order.save(update_fields=[
+            "orc_applicable", "status", "orc_declaration", "updated_at"
+        ])
+
+        approved = workflow.approve_orc_gate(order, self.admin, "Test approval")
+        approved.refresh_from_db()
+
+        self.assertEqual(approved.status, "PENDING_PURCHASE")
+        self.assertEqual(approved.orc_approved_by, self.admin)
+
+        self.assertEqual(Orc.objects.filter(order=order).count(), 1)
+        payable = Orc.objects.get(order=order)
+        self.assertEqual(payable.recipient, recipient)
+        self.assertEqual(payable.approved_payment_mode, "CASH")
+        self.assertEqual(payable.status, "APPROVED")
+        self.assertEqual(payable.approved_by, self.admin)
+        self.assertEqual(payable.approved_at, approved.orc_approved_at)
+        self.assertEqual(payable.gross_amount, Decimal("30.00"))
+        self.assertEqual(payable.net_payable, Decimal("30.00"))
+        self.assertEqual(payable.lines.count(), 1)
+        self.assertEqual(payable.lines.get().amount, Decimal("30.00"))
+
+        # Even if the OAF is manually returned to the approval status,
+        # a second approval must not create another Accounts payable.
+        approved.status = "PENDING_ORC_APPROVAL"
+        approved.save(update_fields=["status"])
+        with self.assertRaises(ValidationError):
+            workflow.approve_orc_gate(approved, self.admin, "Duplicate test")
+
+        self.assertEqual(Orc.objects.filter(order=order).count(), 1)
 
     def orc(self, order, rec, qty, pct, submit=True, approve=False):
         r = self.api(self.accounts).post("/api/orcs/", {"order": order.id, "recipient": rec.id, "remarks": "t",

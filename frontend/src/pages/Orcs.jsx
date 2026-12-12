@@ -85,6 +85,7 @@ function Detail({ o, me, reload, edit }) {
     <div className="card flat">
       <h3>{o.number} · {o.recipient_name} ({o.recipient_pan}) <Badge v={o.status} label={o.status_label} /></h3>
       <p className="muted">Case {o.order_number} · {o.customer_name} · raised by {o.created_by_name} {dmy(o.created_at)}{o.approved_by_name ? ` · approved by ${o.approved_by_name} ${dmy(o.approved_at)}` : ''}{o.remarks ? ` · ${o.remarks}` : ''}</p>
+      <p><b>OAF approved payment mode:</b> {o.approved_payment_mode || 'Not recorded'}</p>
       {o.status === 'REJECTED' && <p className="err">Rejected by Super Admin: {o.rejection_reason}</p>}
       <div className="tablewrap"><table><thead><tr><th>Product line</th><th className="num">Qty</th><th className="num">AURA BL / unit</th><th className="num">BL value</th><th className="num">ORC %</th><th className="num">ORC amount</th></tr></thead>
         <tbody>{o.lines.map((l) => <tr key={l.id}><td>{l.description}</td><td className="num">{Number(l.qty)}</td><td className="num">{inr(l.bl_rate)}</td><td className="num">{inr(l.bl_value)}</td><td className="num">{Number(l.orc_percent)}</td><td className="num">{inr(l.amount)}</td></tr>)}
@@ -142,11 +143,11 @@ export default function Orcs({ me }) {
       <DateFilter value={dates} onChange={setDates} />
       <p className="err">{err}</p>
       <div className="card"><div className="tablewrap"><table>
-        <thead><tr><th>ORC no.</th><th>Case</th><th>Customer</th><th>Recipient (PAN)</th><th className="num">Gross</th><th className="num">TDS</th><th className="num">Net</th><th className="num">Paid</th><th className="num">Balance</th><th>Status</th><th /></tr></thead>
-        <tbody>{rows.map((r) => <tr key={r.id}><td>{r.number}</td><td>{r.order_number}</td><td>{r.customer_name}</td><td>{r.recipient_name} ({r.recipient_pan})</td>
+        <thead><tr><th>ORC no.</th><th>Case</th><th>Customer</th><th>Recipient (PAN)</th><th>OAF payment mode</th><th className="num">Gross</th><th className="num">TDS</th><th className="num">Net</th><th className="num">Paid</th><th className="num">Balance</th><th>Status</th><th /></tr></thead>
+        <tbody>{rows.map((r) => <tr key={r.id}><td>{r.number}</td><td>{r.order_number}</td><td>{r.customer_name}</td><td>{r.recipient_name} ({r.recipient_pan})</td><td>{r.approved_payment_mode || "?"}</td>
           <td className="num">{inr(r.gross_amount)}</td><td className="num">{inr(r.tds_amount)}</td><td className="num">{inr(r.net_payable)}</td><td className="num">{inr(r.paid)}</td>
           <td className="num">{inr(r.balance)}</td><td><Badge v={r.status} label={r.status_label} /></td><td><button className="sm" onClick={() => { setForm(null); setSel(r.id); }}>Open</button></td></tr>)}
-          {rows.length === 0 && <tr><td colSpan={11} className="muted">No ORCs found.</td></tr>}</tbody></table></div></div>
+          {rows.length === 0 && <tr><td colSpan={12} className="muted">No ORCs found.</td></tr>}</tbody></table></div></div>
       {current && <Detail key={current.id} o={current} me={me} reload={load} edit={() => setForm({ ...current })} />}
     </>
   );

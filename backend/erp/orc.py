@@ -332,9 +332,11 @@ def orc_report(group, win, recipient=None):
         if not in_window(d, win):
             continue
         if group == "case":
-            key, labels[key] = o.order.number, f"{o.order.quotation.customer.name} / {o.order.project or '-'}"
+            key = o.order.number
+            labels[key] = f"{o.order.quotation.customer.name} / {o.order.project or '-'}"
         elif group == "recipient":
-            key, labels[key] = o.recipient.pan, o.recipient.name
+            key = o.recipient.pan
+            labels[key] = o.recipient.name
         elif group == "month":
             key = d.strftime("%Y-%m"); labels[key] = d.strftime("%B %Y")
         elif group == "quarter":

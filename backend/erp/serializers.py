@@ -612,6 +612,6 @@ class OrcSerializer(serializers.ModelSerializer):
     class Meta:
         model = Orc
         fields = ["id", "number", "order", "order_number", "customer_name", "recipient", "recipient_name",
-                  "recipient_pan", "status", "status_label", "remarks", "lines", "gross_amount", "tds_percent",
+                  "recipient_pan", "approved_payment_mode", "status", "status_label", "remarks", "lines", "gross_amount", "tds_percent",
                   "tds_amount", "net_payable", "paid", "balance", "payments", "created_by_name", "created_at",
                   "submitted_at", "approved_by_name", "approved_at", "rejection_reason"]
